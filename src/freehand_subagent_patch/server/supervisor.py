@@ -83,6 +83,36 @@ def _group_exists(pgid: int | None) -> bool:
         return False
 
 
+def _process_start_time(pid: int) -> str | None:
+    """Return Linux's process start-time tick count, which distinguishes reused PIDs."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return None
+    # The comm field is parenthesized and may itself contain spaces or parentheses.
+    fields = stat[stat.rfind(")") + 2 :].split()
+    # The first field here is proc stat field 3 (state); starttime is field 22.
+    return fields[19] if len(fields) > 19 else None
+
+
+def _process_matches(pid: Any, start_time: Any) -> bool:
+    if type(pid) is not int or pid <= 1:
+        return False
+    observed = _process_start_time(pid)
+    if isinstance(start_time, str) and start_time and observed is not None:
+        return observed == start_time
+    # /proc is available on the supported Ubuntu target. Keep a liveness fallback for
+    # environments that do not expose it, while persisted Linux start times still guard
+    # against PID reuse wherever they are available.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _cleanup_group(pgid: int | None, grace_s: float) -> None:
     if not _group_exists(pgid):
         return
@@ -110,10 +140,17 @@ class AgentSupervisor:
             session_path = self.home / "sessions" / session_path
         self.current_session = session_path.resolve()
         self.current_session_id = self.current_session.name
-        self.environ["FREEHAND_SESSION"] = str(self.current_session)
         current_info = _read_json(self.current_session / "session.json", {})
         current_info = current_info if isinstance(current_info, dict) else {}
         self.current_info = current_info
+        self.server_pid = os.getpid()
+        self.server_start_time = _process_start_time(self.server_pid)
+        self.server_instance_id = uuid.uuid4().hex
+        inherited_tree_owner = (self.environ.get("FREEHAND_SUBAGENT_TREE_OWNER") or
+                                current_info.get("tree_owner_id"))
+        self.tree_owner_id = (inherited_tree_owner if isinstance(inherited_tree_owner, str) and inherited_tree_owner
+                              else self.server_instance_id)
+        self.environ["FREEHAND_SESSION"] = str(self.current_session)
         inherited_root = current_info.get("root_id")
         inherited_root_path = current_info.get("root_session")
         sessions_root = (self.home / "sessions").resolve()
@@ -300,6 +337,8 @@ class AgentSupervisor:
             owned_here = record.get("owner_session") == str(self.current_session)
             stale_scope = self.depth == 0 or owned_here
             if record.get("status") in ACTIVE_STATUSES and stale_scope:
+                if _process_matches(record.get("owner_server_pid"), record.get("owner_server_start_time")):
+                    continue
                 pgid = record.get("pgid")
                 _cleanup_group(pgid if isinstance(pgid, int) else None, self.shutdown_grace_s)
                 record.update(status="stopped", result=record.get("result") or "server restarted",
@@ -401,6 +440,9 @@ class AgentSupervisor:
             "session_path": None,
             "workdir": selected_workdir,
             "owner_session": str(self.current_session),
+            "owner_server_pid": self.server_pid,
+            "owner_server_start_time": self.server_start_time,
+            "tree_owner_id": self.tree_owner_id,
             "parent_id": self.current_session_id,
             "root_id": self.root_session_id,
             "depth": self.depth + 1,
@@ -481,6 +523,7 @@ class AgentSupervisor:
                 parent_id=self.current_session_id,
                 root_id=self.root_session_id,
                 root_session=str(self.root_session),
+                tree_owner_id=self.tree_owner_id,
                 depth=record["depth"],
                 agent=record.get("agent"),
                 task=record["task"][:MAX_TASK_CHARS],
@@ -567,6 +610,7 @@ class AgentSupervisor:
             parent_id=self.current_session_id,
             root_id=self.root_session_id,
             root_session=str(self.root_session),
+            tree_owner_id=self.tree_owner_id,
             depth=record["depth"],
             agent=record.get("agent"),
             task=record["task"][:MAX_TASK_CHARS],
@@ -665,6 +709,7 @@ class AgentSupervisor:
                 "FREEHAND_SUBAGENT_ROOT": str(self.root_session),
                 "FREEHAND_SUBAGENT_PARENT": self.current_session_id,
                 "FREEHAND_SUBAGENT_DEPTH": str(record["depth"]),
+                "FREEHAND_SUBAGENT_TREE_OWNER": self.tree_owner_id,
             })
             process = subprocess.Popen(argv, cwd=workdir, env=child_env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
@@ -755,6 +800,9 @@ class AgentSupervisor:
                 record["worker_active"] = True
                 record.update(status="queued", error=None, updated_at=time.time())
                 record["owner_session"] = str(self.current_session)
+                record["owner_server_pid"] = self.server_pid
+                record["owner_server_start_time"] = self.server_start_time
+                record["tree_owner_id"] = self.tree_owner_id
                 self.ready_events.setdefault(agent_id, threading.Event())
                 self.stop_events[agent_id] = threading.Event()
                 self._start_worker_locked(agent_id, queue.pop(0), record.get("session_id"))
@@ -861,6 +909,7 @@ class AgentSupervisor:
             active = [
                 agent_id for agent_id, record in self.records.items()
                 if record.get("worker_active") and
+                record.get("tree_owner_id") == self.tree_owner_id and
                 (self.depth == 0 or record.get("owner_session") == str(self.current_session))
             ]
             pgids: list[int] = []

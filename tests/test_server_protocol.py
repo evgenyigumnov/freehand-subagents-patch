@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -288,6 +289,75 @@ def test_sessions_are_isolated_and_shutdown_reaps_process_group(runtime):
     finally:
         isolated.close()
     assert json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped"
+
+
+def test_second_server_does_not_stop_agent_owned_by_first_server(runtime):
+    home, _, _ = runtime
+    first = start_server(runtime)
+    second = None
+    grandchild = None
+    try:
+        spawned = first.call("spawn_agent", {"task": "HOLD while another server starts"})
+        pid_file = home / (spawned["session_id"] + ".grandchild.pid")
+        assert _eventually(pid_file.exists)
+        grandchild = int(pid_file.read_text())
+
+        second = start_server(runtime)
+        rows = second.call("list_agents")["agents"]
+        assert rows[0]["status"] == "running"
+        assert _pid_is_running(grandchild)
+
+        second.close()
+        second = None
+        assert _pid_is_running(grandchild)
+        assert first.call("list_agents")["agents"][0]["status"] == "running"
+    finally:
+        if second is not None:
+            second.close()
+        first.close()
+
+    if grandchild is not None:
+        assert _eventually(lambda: not _pid_is_running(grandchild))
+
+
+def test_server_restart_reaps_orphaned_process_group(runtime):
+    home, _, _ = runtime
+    client = start_server(runtime)
+    restarted = None
+    grandchild = None
+    process_group = None
+    try:
+        spawned = client.call("spawn_agent", {"task": "HOLD until the server crashes"})
+        pid_file = home / (spawned["session_id"] + ".grandchild.pid")
+        assert _eventually(pid_file.exists)
+        grandchild = int(pid_file.read_text())
+        process_group = os.getpgid(grandchild)
+        state_path = next((home / "subagents").rglob("state.json"))
+
+        client.process.send_signal(signal.SIGKILL)
+        assert client.process.wait(timeout=5) == -signal.SIGKILL
+        assert _pid_is_running(grandchild)
+
+        restarted = start_server(runtime)
+        rows = restarted.call("list_agents")["agents"]
+        row = next(item for item in rows if item["agent_id"] == spawned["agent_id"])
+        assert row["status"] == "stopped"
+        assert row["error"] == "server restarted"
+        assert _eventually(lambda: not _pid_is_running(grandchild))
+        state = json.loads(state_path.read_text())
+        assert state["agents"][spawned["agent_id"]]["status"] == "stopped"
+        assert state["agents"][spawned["agent_id"]]["error"] == "server restarted"
+    finally:
+        if client.process.poll() is None:
+            client.process.send_signal(signal.SIGKILL)
+            client.process.wait(timeout=5)
+        if restarted is not None:
+            restarted.close()
+        if process_group is not None and _pid_is_running(grandchild):
+            try:
+                os.killpg(process_group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.parametrize("signal_number", [15, 2])
