@@ -373,8 +373,9 @@ class AgentSupervisor:
         if definition and "reasoning_effort" in definition.locked_fields:
             selected_effort = definition.reasoning_effort
         else:
-            selected_effort = reasoning_effort or self.current_config.get("reasoning_effort") or "low"
-        if selected_effort not in REASONING_EFFORTS:
+            selected_effort = (reasoning_effort if reasoning_effort is not None
+                               else self.current_config.get("reasoning_effort"))
+        if selected_effort is not None and selected_effort not in REASONING_EFFORTS:
             raise SupervisorError("reasoning_effort must be one of: " + ", ".join(sorted(REASONING_EFFORTS)) + ".")
         if definition and "model" in definition.locked_fields:
             selected_model = definition.model

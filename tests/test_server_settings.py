@@ -196,6 +196,23 @@ def test_global_agent_definition_and_spawn_overrides_inherit_parent_defaults(set
         client.close()
 
 
+def test_spawn_does_not_invent_reasoning_effort_when_parent_has_none(settings_runtime):
+    home, root, _, env = settings_runtime
+    config_path = root / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["reasoning_effort"] = None
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    client = start_server((home, root, env))
+    try:
+        spawned = client.call("spawn_agent", {"task": "Use the model's default reasoning settings."})
+        assert spawned["status"] in {"running", "completed"}
+        observed = _observe(home, spawned["session_id"])
+        assert "--effort" not in observed["args"]
+    finally:
+        client.close()
+
+
 def test_agent_files_validate_names_and_do_not_create_children_on_invalid_workdir(settings_runtime):
     home, root, workdir, env = settings_runtime
     client = start_server((home, root, env))
