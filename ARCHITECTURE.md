@@ -5,17 +5,18 @@
 `freehand-subagent-patch` contains two independent components:
 
 - A standalone MCP server that supervises child FreeHand processes. It is registered with FreeHand through the existing `freehand mcp add` command and runs as a background stdio server.
-- An optional small version-specific patch that adds `/subagents` inspection to FreeHand's terminal UI. The patch changes only `src/freehand/ui.py`; the MCP server works without it.
+- A version-specific patcher for optional FreeHand integrations. It offers two independently installable patches: `/subagents` inspection and asynchronous steering of a running Bash tool call.
 
-The MCP server does not modify or inject code into FreeHand. FreeHand's agent loop, runtime, native tool schemas, session lifecycle, web, desktop, ACP, and headless behavior stay upstream. FreeHand reaches the server through its existing MCP client commands from Bash. The TUI patch uses the same server to list and open child sessions.
+The MCP server does not modify FreeHand. The `/subagents` inspection patch changes only `src/freehand/ui.py`. The async shell-steering patch changes the interactive agent runtime and may also change the TUI if its existing message queue needs UI work. Neither patch adds native model tools. The MCP server remains reachable through FreeHand's existing MCP client commands from Bash.
 
-The server-only setup is complete on its own: install and register the MCP server to use subagent orchestration. The TUI patch is a separate optional convenience for people who want to inspect subagents in FreeHand's interactive terminal UI.
+The server-only setup is complete on its own. Each patch can be applied without the other, or both can be applied together. The subagent patch is for inspecting child sessions; the async shell-steering patch is for changing the active task while an agent-issued Bash command is still running.
 
 The initial support matrix is Ubuntu, the official FreeHand `uv tool` installation, and FreeHand `0.1.5`.
 
 ## Confirmed decisions
 
 - The subagent orchestration and lifecycle live entirely in a separate MCP server process.
+- The `/subagents` inspection patch and the async shell-steering patch are independently installable and restorable.
 - Register the server with FreeHand using:
 
   ```bash
@@ -26,8 +27,12 @@ The initial support matrix is Ubuntu, the official FreeHand `uv tool` installati
 
   FreeHand expands `FREEHAND_SESSION` from the process that makes each MCP request. Its persistent MCP proxy therefore scopes the server instance to the active root session.
 - The server owns every child process group it starts. On normal shutdown, idle shutdown, or restart, it stops those processes and records their statuses. Cleanup after an uncatchable process kill is not guaranteed.
-- The FreeHand patch changes only `src/freehand/ui.py`. It adds `/subagents` inspection and does not change `runtime/agent.py`, `session.py`, `prompt.md`, or other runtime files.
-- TUI patching is opt-in through `freehand-subagent-patch patch-tui`; installing and registering the MCP server does not modify FreeHand.
+- The `/subagents` inspection patch changes only `src/freehand/ui.py`. The separate async shell-steering patch may change the agent runtime; it does not add native model tools or change the MCP server's ownership of subagents.
+- Patching remains opt-in. The existing `patch-tui` operation continues to mean `/subagents` inspection; the async shell-steering patch has its own selection and state.
+- Agent-issued Bash calls remain synchronous unless a user message arrives while one is running. Then that call continues in the background, the root agent receives the message, and subsequent Bash calls are synchronous unless they are steered the same way.
+- All user messages are delivered to the root session in arrival order. They are not broadcast to child sessions; the root agent decides whether to use `send_message` or another subagent operation.
+- A background Bash completion is added to the root agent's context automatically at the next safe boundary. It does not interrupt an active model or tool operation.
+- Closing or cancelling the FreeHand session stops background Bash process groups and their descendants.
 - Subagent operations are exposed only as MCP tools. FreeHand's native `Agent.tools` continues to advertise only `bash`.
 - A child gets its task and shared project instructions by default, in its own FreeHand session/transcript. If full context is requested, it can copy the selected root FreeHand session transcript; the server cannot inspect a separate MCP host's conversation history.
 - MCP schemas and returned summaries still consume caller context. Separate child sessions and task-only context are the main context-saving mechanism.
@@ -43,7 +48,10 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 | `src/freehand/runtime/shellenv.py` and `runtime/agent.py`, `tool_bash` | Bash subprocesses receive `FREEHAND_SESSION` and `FREEHAND_HOME`. | The MCP server command can select and isolate the current FreeHand root session. |
 | `src/freehand/session.py`, `sessions_dir`, `create` | Sessions and transcripts are stored separately under the FreeHand home. A session config contains its workdir and resolved provider/model settings. | The external server can launch independent sessions and default their workdir/model from the selected root session. |
 | `src/freehand/ui.py`, `run_headless`; `src/freehand/runtime/agent.py`, `Agent.run`; `src/freehand/cli.py`, `main` | In `freehand -p --json`, the `session` event is emitted immediately before `Agent.run()` loads the session config, task, and transcript. The CLI accepts model/provider/effort overrides before creating the session. | Pass inherited and agent-selected model settings as CLI arguments before launch; include agent instructions in the task text. Use the event to capture the exact child session ID/path, not as a synchronization barrier for changing files. Follow-ups resume that same session through `freehand -p --resume`; the server does not edit provider transcripts directly. |
-| `src/freehand/ui.py`, `Interactive`, `COMMAND_GROUPS` | The terminal command menu and session switching are implemented in `ui.py`; the UI can open an existing session directory. | Keep the installed patch confined to this TUI file. It calls the configured MCP server for metadata, then opens the returned child session. |
+| `src/freehand/ui.py`, `Interactive`, `COMMAND_GROUPS` | The terminal command menu and session switching are implemented in `ui.py`; the UI can open an existing session directory. | Keep the `/subagents` patch confined to this TUI file. It calls the configured MCP server for metadata, then opens the returned child session. |
+| `src/freehand/ui.py`, `Interactive.send`; `src/freehand/runtime/agent.py`, `Agent.queue_message`, `take_pending` | While the interactive agent is busy, the TUI already queues text in the root agent's inbox. `run_turn` drains that inbox before a model request. | The observed delay is inside a running tool call; preserve the existing input path and connect the inbox to the Bash lifecycle. |
+| `src/freehand/runtime/agent.py`, `Agent.tool_bash`, `run_turn`, `cancel` | `tool_bash` starts Bash in a new process group, writes merged output to a session output file, and waits synchronously for exit. `run_turn` dispatches tool calls in order; `cancel` kills the active process group. | The async patch must manage the running process after returning from `tool_bash`, queue its eventual output for a safe boundary, and stop its process group on session shutdown. |
+| `src/freehand_subagent_patch/patcher.py`, `_catalog_entry`, `patch_tui`, `restore_tui` | The current patch catalog accepts one artifact and one target path, `src/freehand/ui.py`, with one backup/state record. | Extend catalog and state handling per patch so each feature can be applied and restored independently, including when both artifacts touch a shared file. |
 
 ## Components and ownership
 
@@ -53,10 +61,10 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 
 1. Ubuntu and official `uv tool` installation detection.
 2. Package/runtime version cross-checks.
-3. HTTPS manifest and patch retrieval for the exact version.
-4. Original checksum validation, backup, staging, atomic replacement, post-patch validation, rollback, and idempotency.
+3. HTTPS manifest and patch retrieval for each selected feature and exact FreeHand version.
+4. Per-feature source checksums, backup, staging, replacement, post-patch validation, rollback, status, restore, and idempotency.
 
-It applies a patch only when the user explicitly runs `freehand-subagent-patch patch-tui`. That optional payload changes one file: `src/freehand/ui.py`. The versioned payload must fail review if it contains another path.
+Each patch is selected explicitly. The existing `patch-tui` operation applies `/subagents` inspection. The patcher must let users select either feature or both, and restore one without removing the other. Each versioned artifact declares its complete target-path set; unexpected paths fail review. If artifacts share a target file, the patcher must validate the composed state and preserve the other selected feature during apply and restore.
 
 ### MCP server command
 
@@ -75,7 +83,7 @@ Follow-up messages are queued by the server and delivered by launching `freehand
 
 The FreeHand MCP proxy starts the stdio process on demand and may stop it after its idle timeout. The server must treat EOF and termination signals as shutdown: stop all child process groups, update persisted statuses, and exit. On a later MCP request FreeHand may start a fresh server process; no child from the previous process should remain active.
 
-### TUI inspection patch
+### Subagent TUI inspection patch
 
 `/subagents` is a human inspection feature, not an orchestration implementation. It:
 
@@ -88,6 +96,20 @@ The FreeHand MCP proxy starts the stdio process on demand and may stop it after 
 When it calls FreeHand's persistent MCP client, the UI temporarily supplies the current session in `FREEHAND_SESSION` so the background proxy expands the saved `${FREEHAND_SESSION}` value correctly. It restores the prior environment afterward and does not change saved MCP settings.
 
 The TUI does not spawn, stop, or message children directly. The MCP server owns those operations. The patch must not add provider tool schemas or dispatch branches.
+
+### Async shell-steering patch
+
+This patch targets the interactive terminal session. It does not add direct model tools or broadcast chat messages to child sessions.
+
+1. Keep ordinary agent-issued Bash calls synchronous.
+2. If a chat message arrives while an agent-issued Bash call is running, leave that process group running in the background and return control to the root agent loop with the queued user message.
+3. Preserve every user message in arrival order. A background transition affects only the Bash call that was active when the message arrived.
+4. When a background Bash process exits, collect its existing merged output and queue it for the next safe boundary. Do not interrupt a model request or another active tool call to deliver it.
+5. On session cancellation or close, stop each background Bash process group and its descendants.
+
+The TUI already queues messages to the active `Agent` while it is busy. The blocked path is `Agent.tool_bash`, which waits for the child process to exit before `run_turn` can drain the inbox. The async patch should first add runtime job ownership and inbox checks at this boundary. Change TUI input handling only if tests show it is needed for delivery or status display.
+
+When a Bash call moves to the background, the current provider tool call still needs a result before the next model request can begin. Complete it with a short result that says the command continues in the background; preserve a valid tool-result sequence if the same model response contains later calls that must wait for the user message.
 
 ## Agent definitions and defaults
 
@@ -106,20 +128,23 @@ The server records child process groups before returning from `spawn_agent`, so 
 
 A hard crash or `SIGKILL` of the server can bypass cleanup. At startup, the new server checks recorded PIDs, marks dead children stopped/crashed, and may terminate any surviving recorded process groups from the previous server generation before accepting work.
 
+The async shell-steering patch gives the interactive root `Agent` ownership of any Bash process it detaches. Background process groups stay tied to that session and are stopped on cancellation or close. Completed output is queued as an agent note and enters the transcript only when the loop reaches a safe boundary; the completion handler must not write concurrently into an in-flight provider request.
+
 ## Patch application flow
 
 1. Confirm Ubuntu and locate the official `uv tool` FreeHand installation.
-2. Cross-check the installed CLI, package, and runtime versions.
-3. Fetch the exact `0.1.5` manifest entry and patch over HTTPS.
-4. Verify the source checksum for `ui.py`; detect an already-applied patch.
-5. Back up `ui.py` under the FreeHand home.
-6. Apply in a staging copy, verify the patched checksum, and atomically replace `ui.py`.
-7. On failure, restore the backup. On FreeHand upgrade, rerun the patcher; unsupported versions are rejected before writes.
+2. Cross-check the installed CLI, package, runtime, and upstream commit versions.
+3. Fetch the selected patch metadata and payload over HTTPS.
+4. Verify the selected patch's expected source state, including any other feature patches already applied.
+5. Back up every target file and apply the selected artifact in a staging copy.
+6. Verify all target checksums and commit the staged files with rollback if any replacement fails.
+7. Record state per patch so applying or restoring one feature preserves the other. Reject unsupported versions and source drift before writes.
 
 ## Tradeoffs and limits
 
 - The separate server survives independently from a FreeHand terminal turn, but its process lifetime owns its subagents. A server shutdown stops all children.
 - FreeHand's persistent MCP proxy has an idle timeout. An idle shutdown also stops children; active work should use MCP wait/status calls as needed.
 - A child shares the selected workdir by default. Concurrent writers can conflict; the caller should assign separate files or serialize edits.
-- The patch is intentionally small and version-specific. The external server package can change without altering FreeHand's agent-loop patch.
+- Background Bash can overlap with later agent work in the same workdir; the async patch must preserve process/output ownership and tests should cover the resulting ordering. It does not introduce workdir-wide file locking.
+- Both FreeHand patches are version-specific. The async shell-steering patch changes runtime behavior and therefore needs pinned source checksums, transactional rollback, and focused lifecycle tests in addition to the UI patch checks.
 - If a child is configured to fork full context, only the calling FreeHand session transcript is available; a separate MCP host conversation is not visible to the server.
