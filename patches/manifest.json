@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "versions": {
+    "0.1.5": {
+      "upstream_commit": "50ffa8842478ff61982d1b2b543fe8486412566c",
+      "patch_path": "patches/freehand/0.1.5/freehand-subagents.patch",
+      "patch_sha256": "bcd85c1bd040e34dc25d32ca66315a10e263cd4e1c8b6da85bfe13d12de4cf86",
+      "files": {
+        "src/freehand/ui.py": {
+          "source_sha256": "dbfcd154f081042235c7082825f1cc152f25c08b5f16acfd2ac8a6cff25539e7",
+          "patched_sha256": "156b0fac368b91e3de86fb49273bb421eac9b52e7db3a9e615c8026438036590"
+        }
+      }
+    }
+  }
+}

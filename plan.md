@@ -1,114 +1,157 @@
 # Plan: FreeHand Subagent Patcher
 
-**Status:** planning only. No patcher or FreeHand runtime implementation has been started.  
-**Target:** Microsoft FreeHand `0.1.5`, official `install.sh` / `uv tool` installation on Ubuntu.  
+**Status:** all six implementation steps are complete. The supported server-only setup uses the standalone MCP server without changing FreeHand; the separate TUI patch remains optional.
+**Target:** Microsoft FreeHand `0.1.5`, official `install.sh` / `uv tool` installation on Ubuntu.
 **Patch catalog:** `https://github.com/evgenyigumnov/freehand-subagents-patch`.
 
 ## Goal
 
-Create a `freehand-subagent-patch` CLI that detects the installed FreeHand version, retrieves its exact patch from the public GitHub catalog, and applies it in place. The first release supports `0.1.5`; unsupported versions return a clear error without modifying FreeHand.
+Build two separate components in this repository:
 
-The FreeHand patch adds native terminal subagents: separate sessions and context, collaboration tools, configurable nesting/concurrency, per-agent Markdown definitions, user steering while the root waits, and `/subagents` inspection in the CLI.
+1. A standalone subagent MCP server, installed as its own command and registered with FreeHand using `freehand mcp add`. FreeHand's MCP client keeps the stdio server in the background. The server owns child processes and stops all subagents when it exits or restarts.
+2. An optional small versioned FreeHand patch limited to the terminal TUI. It adds `/subagents` so a person can inspect server-managed child sessions and open a child transcript. The MCP server works without this patch. When selected, the patch does not change FreeHand's agent loop, runtime, tool schemas, session lifecycle, web, desktop, ACP, or headless behavior.
+
+Server plus MCP registration is a complete supported setup. The TUI patch is a separate optional convenience for people who want to inspect subagents from the interactive terminal UI; it is not required for orchestration or MCP use.
+
+The MCP server is the only model-facing interface for collaboration. FreeHand's existing `freehand mcp tools` / `freehand mcp call` route is used from Bash; no direct native subagent tools are added to the Agent loop.
 
 ## Acceptance criteria
 
 - The patcher runs on Ubuntu against FreeHand installed by the official script, which installs FreeHand through `uv tool`.
-- The patcher detects and cross-checks the installed version before writing files. Only `0.1.5` is accepted initially.
+- The patcher cross-checks the installed package and runtime versions before writing. Only FreeHand `0.1.5` is accepted initially.
+- Installing and registering the MCP server requires no changes to the FreeHand installation.
+- TUI patching is optional and is applied only through an explicit `patch-tui` command.
 - The exact version's patch is fetched from this project's public GitHub repository. A missing catalog entry or checksum mismatch fails before application.
-- Patch application is idempotent, creates recoverable backups, verifies the patched files, and restores originals if application fails.
-- The model can use `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, and `list_agents` from a native FreeHand session.
-- A child starts with only its task and project instructions unless `fork_context: true` requests full parent history. Its default working directory is the parent's; `spawn_agent` may set a different absolute path.
-- The root delegates only on direct user request or applicable project/skill instructions. It waits for active children before finalizing and combines their results.
-- The terminal remains steerable during child waits. User status requests or task changes reach the root; it can message or stop children as needed.
-- Maximum depth defaults to `1`; tree-wide concurrency defaults to `3`. Per-agent concurrency can be overridden in `spawn` or an agent Markdown file, and may raise the effective limit beyond `3`. Agent Markdown settings override conflicting `spawn` values.
-- Agent definitions can be loaded globally from `~/.freehand/agents/*.md` and per project from `.freehand/agents/*.md`.
-- The initial patch does not change FreeHand's web, desktop, ACP, or other platform support.
+- The FreeHand patch changes only the TUI source file needed for `/subagents` inspection. It does not patch `runtime/agent.py`, `session.py`, `prompt.md`, or other agent-loop/runtime code.
+- MCP clients can call `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, and `list_agents` through the separate local server registered with `freehand mcp add`.
+- The MCP server manages its own child FreeHand processes and persists the tree/status needed by the TUI. A normal server shutdown or restart terminates all child process groups and records their stopped status.
+- Each child has a separate FreeHand session and transcript. It receives the task and shared project instructions by default. If full context is requested, the server copies the selected parent FreeHand session context; it cannot inspect unrelated MCP host conversation history.
+- Children use the parent session's resolved model and reasoning effort unless spawn or agent-file settings override them. Agent-file values win over conflicting spawn values.
+- The parent's workdir is the default. A spawn may set a different absolute path.
+- Maximum depth defaults to `1`; tree-wide concurrency defaults to `3`. Agent Markdown files and spawn settings may raise the effective limit as specified below.
+- Agent files load from `~/.freehand/agents/*.md` and project `.freehand/agents/*.md`; a project file wins for a duplicate name.
+- `freehand mcp add subagents --persistent --env FREEHAND_SESSION='${FREEHAND_SESSION}' -- freehand-subagents-mcp` registers a background server scoped to the current FreeHand session. TUI inspection uses that same MCP server and session.
+- `/subagents` lists active and completed child sessions and can open a child thread for inspection.
 
-## Confirmed constraints and decisions
+## Confirmed architecture decisions
 
-- Patch the installed FreeHand package in place. The user reruns the patcher after updating FreeHand.
-- Support Ubuntu, the official `uv tool` install path, and FreeHand `0.1.5` only.
-- Store both the patcher and versioned patch catalog in this repository's public GitHub repository.
-- Children are separate FreeHand processes/sessions and share the chosen filesystem path. Each child may have a separate absolute workdir.
-- Default model and reasoning effort inherit from the parent. Spawn may override them unless the selected agent file sets them; the file then wins.
-- Nested spawning is allowed, but the default depth limit `1` permits only root-to-child spawning.
-- Global concurrency `3` is the tree-wide default; agent-specific settings in Markdown may raise the effective budget.
-- Spawn-level concurrency can override the default unless the selected agent Markdown file sets that field; then the file wins.
-- The only user interface in the first version is FreeHand's CLI.
+- The MCP server is a separate process and remains independent of FreeHand's Agent loop. Restarting or stopping the server stops all child agents it owns.
+- The installed FreeHand patch is TUI-only. The expected patch payload is a diff to `src/freehand/ui.py` only.
+- The TUI patch is optional; the MCP server remains fully usable when it is not applied.
+- Install the patcher and MCP-server commands from this repository's package, then register the server with FreeHand's existing `mcp add --persistent` support.
+- The server is scoped by `FREEHAND_SESSION`; the variable is passed in the MCP server config so FreeHand starts a separate persistent server for each root session.
+- MCP schemas and returned summaries still consume some caller context. The main context saving comes from separate child sessions and sending only task/project instructions by default.
+- Server lifecycle is owned by the MCP process. On normal shutdown, idle shutdown, or restart, terminate child process groups and mark the stored records as stopped. Recovery after an uncatchable process kill is not guaranteed.
+- Keep the initial patch compatible with FreeHand `0.1.5` only. Users rerun the patcher after upgrading FreeHand; the payload remains limited to the UI integration.
 
-## Existing source facts
+## Source facts
 
-The target source is pinned to upstream commit `50ffa8842478ff61982d1b2b543fe8486412566c` (`v0.1.5`). Its runtime currently advertises one tool (`bash`) and dispatches only that tool in `Agent.run_turn`. Sessions are stored under the FreeHand home and already have independent `session.json`, `config.json`, transcript, state, and lock files. `ui.Interactive` processes slash commands and already queues/steers messages while the model works. See [ARCHITECTURE.md](ARCHITECTURE.md) for the source paths and component boundaries.
+The design targets upstream commit [`50ffa8842478ff61982d1b2b543fe8486412566c`](https://github.com/microsoft/FreeHand/tree/50ffa8842478ff61982d1b2b543fe8486412566c), tagged `v0.1.5`.
 
-## Planned files
+- FreeHand's `src/freehand/mcp.py` supports stdio MCP servers and a `persistent` mode. Its persistent daemon is started on demand by `freehand mcp tools/call` and exits after an idle timeout. A server should stop owned children when its stdio closes.
+- `freehand mcp add NAME -- COMMAND ...` stores the server command in FreeHand settings; `--persistent` opts into the background daemon. `${VAR}` values in the MCP environment are expanded from the calling process.
+- FreeHand's Bash subprocess inherits `FREEHAND_SESSION`, so a configured server can be scoped to the active terminal session.
+- FreeHand sessions already store independent `session.json`, `config.json`, transcript, state, and lock files under the FreeHand home.
+- `src/freehand/ui.py` owns the interactive terminal command menu and session switching. The TUI can use FreeHand's existing MCP client to query the registered server and open a returned child session.
+- The Agent loop currently advertises and dispatches only `bash`. This patch must leave that behavior unchanged.
 
-New files in this repository:
+See [ARCHITECTURE.md](ARCHITECTURE.md) for component boundaries and lifecycle details.
 
-- `pyproject.toml` — package metadata and the `freehand-subagent-patch` console entry point.
-- `src/freehand_subagent_patch/__init__.py` and `__main__.py` — package and module entry points.
-- `src/freehand_subagent_patch/cli.py` — command-line arguments and user-facing output.
-- `src/freehand_subagent_patch/detect.py` — Ubuntu, `freehand` executable, uv environment, and version detection.
-- `src/freehand_subagent_patch/catalog.py` — HTTPS manifest and artifact retrieval/checksum validation.
-- `src/freehand_subagent_patch/apply.py` — staging, backup, atomic replacement, rollback, and already-patched detection.
-- `patches/manifest.json` and `patches/freehand/0.1.5/freehand-subagents.patch` — exact-version patch catalog.
-- `tests/` — offline tests for detection, catalog validation, patch application, rollback, and idempotency.
-- `README.md` — install, run, compatibility, restore, and supported-feature instructions.
+## Superseded implementation work
 
-The `0.1.5` patch payload is expected to add `src/freehand/runtime/subagents.py` and update upstream `runtime/agent.py`, `session.py`, `ui.py`, and `prompt.md`. The exact diff will be finalized against the pinned upstream tree during implementation.
+On 2026-12-13, initial subagent work was implemented and tested inside `/tmp/freehand-subagents-v015`. It changed FreeHand runtime/session files and added direct model-tool wiring. The user then chose a separate MCP server and a TUI-only patch. Those runtime/session changes were superseded and excluded from the final payload; the versioned TUI-only patch was generated from a clean pinned checkout.
+
+The superseded work passed its then-current focused checks. Recorded stage results:
+
+- **Old step 1 (runtime manager):** 9 subagent scenarios passed; focused upstream runtime/terminal suite passed 98 tests with 1 skipped; pyflakes, compileall, diff-check, and CPython 3.9.25 import passed.
+- **Old step 2 (session and agent settings):** 11 settings scenarios passed; combined targeted upstream suite passed 244 tests with 1 skipped; pyflakes, compileall, diff-check, and CPython 3.9.25 import passed. A broader run was stopped at 407 passed, 2 Chromium `DevToolsActivePort` failures, and 1 related browser setup error; the initial ACP regression was fixed and its focused check passed.
+- **Old step 3 (TUI with runtime manager):** its focused runtime/settings/UI suite passed 255 tests with 1 skipped; pyflakes, compileall, diff-check, and CPython 3.9.25 checks passed. This work was halted when the independent-server/TUI-only architecture was confirmed.
+
+These results do not verify the revised architecture and none of those runtime/session changes belong in the final payload.
+
+## Planned repository files
+
+- `pyproject.toml` — package metadata and console commands for `freehand-subagent-patch` and `freehand-subagents-mcp`.
+- `src/freehand_subagent_patch/` — version detection, catalog access, transactional patching, and CLI.
+- `src/freehand_subagent_patch/server/` — standalone MCP protocol, process supervisor, session creation, agent-file parsing, and persistent state.
+- `patches/manifest.json` and `patches/freehand/0.1.5/freehand-subagents.patch` — the UI-only FreeHand patch and exact source/patched checksums.
+- `tests/` — offline tests for server lifecycle/MCP transport and patcher detection, validation, rollback, and idempotency.
+- `README.md` — installation, `freehand mcp add`, TUI inspection, configuration, restore, and support matrix.
+- `ARCHITECTURE.md` — component boundaries, data flow, and lifecycle.
 
 ## Implementation steps
 
-1. **Build the patched runtime and collaboration protocol.**
+1. **Build the standalone MCP server and process supervisor.**
 
-   **Files:** In a temporary checkout of FreeHand `v0.1.5`, update `src/freehand/runtime/agent.py` and `src/freehand/prompt.md`; add `src/freehand/runtime/subagents.py`. The resulting unified diff will later be stored at `patches/freehand/0.1.5/freehand-subagents.patch`.
+   **Files:** Server package under `src/freehand_subagent_patch/server/`; console entry point added when packaging in step 5.
 
-   **Action:** Add provider-neutral function schemas and dispatch for the collaboration tools. Implement child-session creation, task-only context by default, full-context fork, model/effort resolution, absolute workdir validation, depth checks, shared-tree concurrency accounting, mailboxes, result collection, and child stop handling. Keep runtime code standard-library-only and Python 3.9-compatible.
+   **Action:** Implement stdio MCP initialization, tool discovery/calls, validation, a session-scoped tree, child process launch, result/status collection, messaging, stopping, and shutdown cleanup. Launch children using the installed FreeHand CLI/runtime without changing FreeHand source. The server owns every child process group and stops them when the MCP stdio connection closes. Keep server state under `FREEHAND_HOME` and isolate trees by `FREEHAND_SESSION`.
 
-   **Validation:** In a disposable `v0.1.5` checkout, exercise the tool schemas and dispatch with existing fake providers; verify missing/invalid arguments, depth limits, default context isolation, `fork_context: true`, and child completion without real model API calls.
+   **Validation:** TDD tests with a fake FreeHand executable and local MCP client cover initialize/list/call, malformed requests, spawn/wait/result, follow-up, stop, process groups, persisted status, and shutdown/restart cleanup. Run Python 3.9 compatibility checks for the server.
 
-2. **Add agent settings and session lifecycle integration.**
+2. **Add session configuration and agent-file support to the server.**
 
-   **Files:** In the temporary FreeHand checkout, update `src/freehand/session.py`; add agent-definition loading code under `src/freehand/` if the runtime module should not own it. The exact upstream diff remains part of `patches/freehand/0.1.5/freehand-subagents.patch`.
+   **Files:** Server settings/session helpers under `src/freehand_subagent_patch/server/`.
 
-   **Action:** Load global and project agent Markdown files, resolve project-local files before global files, parse front matter and body instructions, and lock fields set by a selected file above conflicting spawn values. Copy the parent's resolved provider/session configuration before applying permitted agent settings. Persist parent-child IDs and statuses without sharing transcript files between sessions.
+   **Action:** Read the selected FreeHand session's resolved configuration and workdir. Load global `~/.freehand/agents/<name>.md` and project `.freehand/agents/<name>.md`, with project-over-global resolution. Parse front matter fields `name`, `description`, `model`, `reasoning_effort`, and `max_concurrent`, plus Markdown instructions. A set file field wins over spawn; unset model/effort fall back to the selected parent session. Global defaults live in `~/.freehand/config.json` under `subagents`, defaulting to `max_depth: 1` and `max_concurrent: 3`.
 
-   **Validation:** Use temporary home/project directories to check global and project discovery, project-over-global name resolution, file-over-spawn precedence, fallback to parent model/effort, and persistence across process restarts.
+   **Validation:** TDD tests use temporary homes/projects to check resolution, scalar/block front matter, locked fields, inherited model/effort, workdir validation, concurrency/depth limits, and state across server restarts.
 
-3. **Add terminal orchestration controls and live steering.**
+3. **Implement the optional TUI-only inspection patch.**
 
-   **Files:** In the temporary FreeHand checkout, update `src/freehand/ui.py` and any required runtime/session glue; include the changes in the same versioned patch.
+   **Files:** In a clean temporary checkout of FreeHand `v0.1.5`, update `src/freehand/ui.py` only. Keep UI tests outside the installed patch payload.
 
-   **Action:** Add `/subagents` to the CLI command menu. Show active/completed agents and permit opening a child thread for inspection. Make `wait_agent` yield to a user message without stopping children; let the root answer status questions, send follow-ups, and stop agents when the user changes scope. Keep web, desktop, and ACP untouched.
+   **Action:** Add `/subagents` to the command menu. Use the existing FreeHand MCP client and the configured server to list active/completed children for the current `FREEHAND_SESSION`, then open a selected child session for transcript inspection. If the server is absent or unavailable, show a clear message without changing Agent tools or runtime behavior. This patch is a separate opt-in and is never required for MCP operation.
 
-   **Validation:** Drive the terminal interaction with the existing pseudo-terminal driver and fake providers. Confirm status questions are handled while a child remains active, task changes can be sent to a child, stop works, and root finalization waits for requested child results.
+   **Validation:** TDD pseudo-terminal tests cover empty/list/open/error cases and confirm the model's tool list remains `bash` only. Verify the generated diff changes only `src/freehand/ui.py`; leave web, desktop, ACP, and headless behavior untouched.
 
-4. **Create and verify the versioned patch payload.**
+4. **Create and verify the optional UI-only versioned patch payload.**
 
    **Files:** `patches/manifest.json`, `patches/freehand/0.1.5/freehand-subagents.patch`.
 
-   **Action:** Generate a clean diff from the pinned `v0.1.5` checkout. Record exact original and patched checksums in the manifest. Ensure the payload changes only the runtime/session/prompt/CLI files needed for the agreed first-release scope.
+   **Action:** Generate a clean diff from the pinned `v0.1.5` checkout. Record exact original and patched checksums for `src/freehand/ui.py`. Reject any payload that touches non-TUI source files.
 
-   **Validation:** Run `git apply --check` against a fresh checkout of the pinned commit, apply the patch to a second disposable checkout, and verify the resulting diff and checksums match the manifest.
+   **Validation:** Run `git apply --check` against a fresh checkout, apply to a second disposable checkout, inspect the diff paths, and verify both checksums.
 
-5. **Implement the Ubuntu patcher and safe in-place application.**
+5. **Implement the optional TUI patcher command and package both commands.**
 
-   **Files:** `pyproject.toml`, `src/freehand_subagent_patch/__init__.py`, `src/freehand_subagent_patch/__main__.py`, `src/freehand_subagent_patch/cli.py`, `src/freehand_subagent_patch/detect.py`, `src/freehand_subagent_patch/catalog.py`, `src/freehand_subagent_patch/apply.py`, and `tests/`.
+   **Files:** `pyproject.toml`, `src/freehand_subagent_patch/cli.py`, `detect.py`, `patcher.py`, the server entry point, and tests.
 
-   **Action:** Add the console command. Locate the Python environment used by the `freehand` executable, confirm it is the supported uv-tool install, and cross-check package/runtime version `0.1.5`. Fetch only the matching public catalog entry. Validate source checksums, create backups, stage patching, atomically replace files, verify output checksums, roll back on failure, and recognize an already-applied patch. Reject unsupported versions and incompatible local modifications before writes.
+   **Action:** Add Ubuntu/official uv-tool detection and exact FreeHand version cross-checks for the explicit `patch-tui` command. Fetch only the matching patch over HTTPS, validate original checksums, make recoverable backups, stage and atomically replace the UI file, verify patched checksums, roll back on failure, and recognize an already-applied patch. Installing the package exposes `freehand-subagents-mcp` without modifying FreeHand; expose `freehand-subagent-patch patch-tui` as the opt-in UI patch command.
 
-   **Validation:** With temporary fake installations and a local HTTP fixture, verify supported/unsupported versions, source mismatch, checksum failure, backup and rollback, repeat application, and status output. Run `python3 -m compileall -q src/freehand_subagent_patch` and `uv run pyflakes src/freehand_subagent_patch`.
+   **Validation:** With fake installations and a local HTTP fixture, verify supported/unsupported versions, catalog absence, checksum failure, backup/rollback, repeat application, and status output. Run compileall, pyflakes, and the full patcher/server tests.
 
 6. **Document install and maintenance.**
 
-   **Files:** `README.md`, `ARCHITECTURE.md`, `plan.md`.
+   **Files:** `README.md`, `ARCHITECTURE.md`, and `plan.md`.
 
-   **Action:** Document how to install the patcher with `uv`, run it after each FreeHand update, inspect subagent threads, configure agent Markdown files and concurrency, and restore the backed-up upstream files. State that only Ubuntu / official uv install / FreeHand `0.1.5` is supported initially.
+   **Action:** Document package installation, server-only setup with `freehand mcp add subagents --persistent`, current-session scoping, server shutdown behavior, agent Markdown/default settings, optional `patch-tui` use and `/subagents`, restore, and the supported matrix. State clearly that MCP works without modifying FreeHand and the optional patch changes only the TUI.
 
-   **Validation:** Check every documented path and command against the implementation and compare README compatibility claims with the manifest.
+   **Validation:** Check each documented command and path against the implementation and compare compatibility claims with the manifest.
 
-## Verification commands for implementation
+## Stage results
 
-These commands are planned for the implementation phase; they were not run while creating this plan:
+- **Step 1 — standalone MCP server and process supervisor (complete, 2026-12-13):** Added a stdlib JSON-lines MCP server with `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, and `list_agents`. It scopes persisted state by `FREEHAND_SESSION`, launches children through the installed FreeHand CLI, reads the child session ID/path from the CLI's JSON session event, queues follow-ups with `--resume`, and terminates owned process groups on stop, EOF, or termination signals. The server returns bounded summaries and does not expose transcripts. Tests cover MCP discovery/calls, invalid arguments and malformed JSON, spawn/wait/follow-up, result bounds, stop/shutdown cleanup, restart state, and session isolation.
+  - **Verification:** `PYTHONPATH=src pytest -q tests/test_server_protocol.py` — 11 passed on CPython 3.14.4; CPython 3.9.25 — 11 passed. `compileall`, `pyflakes`, and `git diff --check` passed.
+  - **Deferred to step 5:** the `freehand-subagents-mcp` console entry point and package metadata. The server currently runs as `python -m freehand_subagent_patch.server`.
+- **Step 2 — session settings and agent files (complete, 2026-12-13):** Added global/project agent Markdown lookup with project precedence, scalar and block front matter parsing, role instructions, and file-locked model/effort/concurrency fields. Children inherit provider/model/effort and the parent workdir by default, accept allowed spawn overrides, and use FreeHand's native `session.fork()` for an optional full-context copy of the selected FreeHand session. Depth and concurrency are enforced against a root-shared file-locked ledger across nested MCP instances; stopping an agent cascades to its descendants, and root shutdown terminates all recorded process groups.
+  - **TDD:** Initial settings scenarios — 6 failed for missing behavior; a nested-stop scenario also failed while leaving its descendant running. Both failures were resolved in the implementation.
+  - **Verification:** Combined server suite — 19 passed on CPython 3.14.4 and 19 passed on CPython 3.9.25. Pyflakes, compileall, Python 3.9 import/grammar checks, and `git diff --check` passed. Tests use a fake FreeHand CLI and fake `session.fork`; no provider/API calls were made.
+  - **Follow-up:** Final combined verification exposed a race where a nested worker could overwrite a newer root shutdown status while saving its own process fields. Field-level, baseline-aware merges now preserve newer disk values; late workers also retain terminal `stopping`/`stopped` states. TDD regressions reproduced the error before the fix. Root/nested shutdown stress passed 30/30 runs.
+- **Step 3 — optional TUI-only inspection (complete, 2026-12-13):** In a clean FreeHand `v0.1.5` worktree, added `/subagents` to the command menu and dispatch. It calls `list_agents` through FreeHand's MCP client, displays child task/status rows, opens a validated child session, and reports missing, unavailable, or failing servers. For persistent MCP, the UI temporarily supplies the active `FREEHAND_SESSION` while the proxy starts/calls, then restores the previous environment. Upstream changes are limited to `src/freehand/ui.py`; no Agent/native tools or runtime code changed.
+  - **TDD:** Four initial terminal scenarios failed because `/subagents` was unknown. A persistent-proxy regression then failed with `the persistent server did not start in time` when `FREEHAND_SESSION` was absent; the scoped environment fix resolved it.
+  - **Verification:** `tests/test_subagents_ui.py` plus `tests/test_terminal.py` — 33 passed, 1 deselected. The deselected upstream test requires changing `docs/usage.md`, which is outside the UI-only patch payload. Pyflakes, compileall, and `git diff --check` passed; the persistent daemon was stopped in test teardown.
+  - **Worktree:** `/tmp/freehand-subagents-stage3-v015`, pinned to `50ffa8842478ff61982d1b2b543fe8486412566c`; retained as the source for the verified payload.
+- **Step 4 — versioned UI-only patch payload (complete, 2026-12-13):** Added `patches/freehand/0.1.5/freehand-subagents.patch` and a schema-versioned `patches/manifest.json`. The manifest pins upstream commit `50ffa8842478ff61982d1b2b543fe8486412566c`, the relative payload path and SHA256, and source/patched SHA256 values for only `src/freehand/ui.py`.
+  - **TDD:** Two payload validation tests initially failed because the manifest/artifact were missing; they pass with the catalog entry.
+  - **Verification:** `tests/test_patch_payload.py` — 2 passed. Independent SHA256 checks matched source, patched source, and payload. `git apply --check` and apply succeeded in a fresh pinned worktree; the result changed exactly `src/freehand/ui.py` and matched its patched checksum. `git diff --check` passed.
+- **Step 5 — package, patcher, and entry points (complete, 2026-12-13):** Added a dependency-free Python package with `freehand-subagents-mcp` and `freehand-subagent-patch` commands. The explicit `patch-tui`, `status`, and `restore-tui` actions detect the official Ubuntu `uv tool` installation, cross-check CLI/package/runtime versions, fetch only the pinned HTTPS catalog artifact, and enforce the single-file TUI path and source/patched/payload checksums. Patching uses a protected backup, staging, atomic replacement, rollback, and idempotency checks. Status and restore reject an unsupported upgraded FreeHand version before accessing patch state or changing files.
+  - **TDD:** Initial patcher/detector tests failed because their modules were missing. Two upgrade-safety scenarios then failed because `status` and `restore-tui` accepted 0.1.5 state for a 0.1.6 installation; the shared version guard resolved both.
+  - **Verification:** Full suite — 37 passed on CPython 3.14.4 and 37 passed on CPython 3.9.25. Patcher/detection/payload subset — 16 passed. Pyflakes, compileall on both Python versions, wheel build, CLI help/status, and `git diff --check` passed. The installed official FreeHand detector identified version 0.1.5; `status` reported `not patched`, and its UI file was not modified.
+- **Step 6 — documentation (complete, 2026-12-13):** Added `README.md` for package installation, server-only MCP registration/use, lifecycle and idle timeout, agent definitions/defaults, optional TUI inspection, status, and restore. Both this plan and `ARCHITECTURE.md` state that MCP plus the server is a complete supported setup; the optional patch only adds TUI inspection and never changes FreeHand's agent loop or native tools.
+  - **Verification:** Checked `freehand mcp add`, `tools`, `call`, and `remove` examples against the installed FreeHand CLI help; checked package entry points and supported version against `pyproject.toml` and the manifest; verified Markdown code fences and whitespace. No FreeHand registration or TUI installation was performed.
+
+## Verification commands
 
 ```bash
 python3 -m compileall -q src/freehand_subagent_patch
@@ -116,19 +159,11 @@ uv run pyflakes src/freehand_subagent_patch
 uv run pytest -q
 ```
 
-In a disposable FreeHand `v0.1.5` checkout, run the focused upstream checks for changed runtime and CLI paths:
+In the disposable FreeHand `v0.1.5` checkout:
 
 ```bash
-uv run pyflakes src/freehand/runtime src/freehand
-uv run pytest -q tests/test_runtime.py tests/test_tool_descriptions.py tests/test_interactive.py tests/test_terminal.py
+uv run pyflakes src/freehand/ui.py
+uv run pytest -q tests/test_subagents_ui.py tests/test_interactive.py tests/test_terminal.py
 ```
 
-Also perform an end-to-end patcher run against a copied uv-tool installation or equivalent fixture. Confirm that an unsupported-version run leaves all target files byte-for-byte unchanged. Do not patch the active FreeHand install during verification.
-
-## Open implementation assumptions
-
-- Agent files use YAML front matter followed by Markdown instructions.
-- A project-local agent file overrides a global agent file with the same name.
-- The global `subagents` defaults are stored in `~/.freehand/config.json`.
-- Backups live below the FreeHand home (respecting `FREEHAND_HOME`) and remain available for explicit restore.
-- The exact CLI command for opening a child thread will be `/subagents`; this follows the Codex-style behavior and FreeHand's existing slash-command menu.
+Also run an end-to-end patcher check against a copied installation. Confirm unsupported-version and source-mismatch runs leave all target files byte-for-byte unchanged. Never patch the active FreeHand install during verification.

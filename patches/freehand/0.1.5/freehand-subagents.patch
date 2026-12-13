@@ -1,0 +1,118 @@
+diff --git a/src/freehand/ui.py b/src/freehand/ui.py
+index 93ec412..75e5983 100644
+--- a/src/freehand/ui.py
++++ b/src/freehand/ui.py
+@@ -64,2 +64,3 @@ COMMAND_GROUPS = [
+         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
++        "/subagents": "inspect and open child Freehand sessions",
+         "/rename": "give this session a title",
+@@ -2570,2 +2571,4 @@ class Interactive:
+             self.mcp(arg)
++        elif cmd == "/subagents":
++            self.subagents()
+         elif cmd == "/diff":
+@@ -2795,1 +2798,104 @@ class Interactive:
++    # ---- /subagents, /mcp, /diff, /copy ---------------------------------------------------------------------------- #
++    def subagents(self) -> None:
++        """List and open the child sessions managed by the optional subagents MCP server."""
++        from freehand import mcp
++
++        known = mcp.servers(session.load_settings())
++        name = "subagents"
++        spec = known.get(name)
++        if spec is None:
++            self.say("No subagents MCP server. Add it with `freehand mcp add subagents --persistent "
++                     "--env 'FREEHAND_SESSION=${FREEHAND_SESSION}' -- freehand-subagents-mcp`.", "warn")
++            return
++
++        # The top-level UI process does not get FREEHAND_SESSION from Agent.tool_bash. Resolve the placeholder
++        # against the session currently open in this TUI, without changing Freehand's saved MCP configuration.
++        spec = dict(spec)
++        spec["env"] = dict(spec.get("env") or {})
++        spec["env"]["FREEHAND_SESSION"] = str(self.dir.resolve())
++
++        def list_agents() -> list[dict[str, Any]]:
++            # PersistentClient starts its daemon with the current process environment; keep the session scope set
++            # through client startup and restore it even if the wait is cancelled or the MCP call fails.
++            had_session_env = "FREEHAND_SESSION" in os.environ
++            previous_session_env = os.environ.get("FREEHAND_SESSION")
++            os.environ["FREEHAND_SESSION"] = str(self.dir.resolve())
++            try:
++                with mcp.open_client(name, spec, timeout=MCP_TIMEOUT_S) as client:
++                    result = client.call("list_agents", {})
++            finally:
++                if had_session_env:
++                    os.environ["FREEHAND_SESSION"] = previous_session_env or ""
++                else:
++                    os.environ.pop("FREEHAND_SESSION", None)
++            if result.get("isError"):
++                raise mcp.McpError(mcp.result_text(result) or "the server reported an error")
++            try:
++                payload = json.loads(mcp.result_text(result))
++            except (TypeError, ValueError):
++                raise mcp.McpError("the server returned an invalid list_agents reply") from None
++            agents = payload.get("agents") if isinstance(payload, dict) else None
++            if not isinstance(agents, list) or any(not isinstance(agent, dict) for agent in agents):
++                raise mcp.McpError("the server returned an invalid list_agents reply")
++            return agents
++
++        try:
++            done, agents = self.wait("Asking subagents for child sessions", list_agents)
++        except Exception as exc:  # noqa: BLE001 — show transport and server errors in the terminal
++            self.say(f"subagents: {exc}", "err")
++            return
++        if not done:
++            return
++        if not agents:
++            self.say("No subagents yet.", "dim")
++            return
++
++        rows: list[tuple[str, str]] = []
++        for agent in agents:
++            agent_id = str(agent.get("agent_id") or agent.get("session_id") or "unknown agent")
++            status = str(agent.get("status") or "unknown")
++            task = " ".join(str(agent.get("task") or "").split())
++            rows.append((f"{agent_id} · {status}", task[:100]))
++        pick = self.select("Subagents", rows, subtitle="Enter opens the child session · /resume switches sessions; ctrl+a shows every folder")
++        if pick is None:
++            return
++
++        record = agents[pick]
++        raw_path = record.get("session_path")
++        if not isinstance(raw_path, str) or not raw_path:
++            self.say("This subagent has no session path to open.", "err")
++            return
++        child = Path(raw_path).expanduser().resolve()
++        sessions = session.sessions_dir().resolve()
++        try:
++            child.relative_to(sessions)
++        except ValueError:
++            self.say("This subagent session is outside Freehand's sessions directory.", "err")
++            return
++        if not child.is_dir() or not (child / "session.json").is_file():
++            self.say("This subagent session no longer exists.", "err")
++            return
++        session_id = record.get("session_id")
++        if isinstance(session_id, str) and session_id and child.name != session_id:
++            self.say("This subagent's session ID and path do not match.", "err")
++            return
++
++        where = Path(str(record.get("workdir") or self.cwd)).expanduser()
++        if not where.is_dir():
++            info = session.info(child)
++            where = Path(str(info.get("cwd") or self.cwd)).expanduser()
++        if where.is_dir() and where != self.cwd:
++            self.cwd = where.resolve()
++            if self.prompt is not None:
++                self.prompt.files = inputs.FileIndex(self.cwd)
++                history = self.prompt.buffer.history
++                if isinstance(history, inputs.ProjectHistory):
++                    history.cwd = str(self.cwd)
++        self.open(child)
++        self.forget_inputs()
++        self.start_over()
++        agent_id = str(record.get("agent_id") or child.name)
++        status = str(record.get("status") or "unknown")
++        self.say(f"Opened subagent {agent_id} ({status}); /resume switches sessions (ctrl+a shows every folder).", "dim")
++
+     # ---- /mcp, /diff, /copy ---------------------------------------------------------------------------------------- #
