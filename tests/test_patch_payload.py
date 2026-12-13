@@ -1,4 +1,4 @@
-"""Local validation for the pinned, UI-only patch catalog entry."""
+"""Local validation for the pinned /subagents patch catalog entry."""
 
 import hashlib
 import json
@@ -10,14 +10,15 @@ REPO = Path(__file__).resolve().parents[1]
 VERSION = "0.1.5"
 UPSTREAM_COMMIT = "50ffa8842478ff61982d1b2b543fe8486412566c"
 UI_PATH = "src/freehand/ui.py"
+PATCH_ID = "subagents"
 
 
 def _entry():
     manifest = json.loads((REPO / "patches" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == 1
-    entry = manifest["versions"][VERSION]
-    assert entry["upstream_commit"] == UPSTREAM_COMMIT
-    return entry
+    assert manifest["schema_version"] == 2
+    version = manifest["versions"][VERSION]
+    assert version["upstream_commit"] == UPSTREAM_COMMIT
+    return version["patches"][PATCH_ID]
 
 
 def test_manifest_describes_exactly_the_supported_ui_patch():

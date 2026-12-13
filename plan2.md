@@ -1,6 +1,6 @@
 # Plan 2: Independent TUI Patches and Asynchronous Bash Steering
 
-**Status:** Proposed; implementation has not started.
+**Status:** Complete; stages 1–6 are complete.
 **Target:** Microsoft FreeHand `0.1.5`, pinned upstream commit `50ffa8842478ff61982d1b2b543fe8486412566c`, official Ubuntu `uv tool` installation.
 
 This plan adds async shell steering to the completed baseline documented in [plan.md](plan.md); it does not replace the standalone MCP server or the existing `/subagents` patch.
@@ -133,3 +133,52 @@ git diff --check
 ```
 
 Also verify the generated artifacts with `git apply --check`, independent SHA256 checks, and patcher tests for each individual and combined patch state. All model calls in tests must use the fake provider.
+
+## Execution log
+
+### Stage 1 — failing end-to-end scenarios
+
+- **Result:** Complete. Added six offline scenarios to the disposable FreeHand checkout at `/tmp/freehand-plan2-step1` (`50ffa8842478ff61982d1b2b543fe8486412566c`); upstream runtime and UI remain unchanged.
+- **Coverage:** synchronous Bash without a message; FIFO user messages and deferral of later tool calls; completion output/status/duration at the next safe model boundary; completion while another tool is active; cancellation of a process group and descendants; terminal close cleanup.
+- **RED verification:** `uv run pytest -q tests/test_async_shell_steering.py` exited 1 with `5 failed, 1 passed in 16.62s`. The no-message synchronous scenario passed. The five async scenarios timed out waiting for the next model request before Bash exited, confirming the missing steering behavior on the pinned upstream.
+- **Other checks:** `uv run pyflakes tests/test_async_shell_steering.py` and `git diff --check` exited 0. The first test run exposed an orphaned test process on timeout; test cleanup was corrected, the RED run was repeated, and no Bash/sleep test processes remained.
+
+### Stage 2 — session-owned background Bash handling
+
+- **Result:** Complete in `/tmp/freehand-plan2-step1`. Updated `src/freehand/runtime/agent.py` and made a minimal `src/freehand/ui.py` change so closing an idle interactive session cancels its detached Bash jobs. `Agent.async_shell_steering` defaults to false and is enabled only by `Interactive`; ordinary Agent, web Controller, headless, and ACP paths retain synchronous behavior. The native provider tool schema remains `['bash']`.
+- **Behavior:** A TUI Bash call remains synchronous until an inbox message arrives during that call. The root loop then resumes with FIFO messages, returns a bounded background notice for the Bash call, and returns explicit deferred results for later tool calls. A waiter captures the command result and queues it for the next safe model boundary. Cancellation and idle TUI close stop owned process groups. Synchronous Bash output, including its existing timeout text, remains compatible.
+- **TDD RED:** On a clean baseline worktree at the pinned upstream commit, the corrected scenario file exited 1 with `7 failed, 1 passed`; failures exercised missing steering, deferred calls, and background completion metadata. No test fixture errors or Bash/sleep processes remained.
+- **GREEN verification:** After the TUI-only opt-in gate, `uv run pytest -q tests/test_async_shell_steering.py tests/test_runtime.py tests/test_interactive.py tests/test_terminal.py tests/test_snapshots.py tests/test_acp.py tests/test_acp_mcp.py` exited 0 with `151 passed, 2 skipped`.
+- **Other checks:** `uv tool run --with pyflakes pyflakes src/freehand/runtime/agent.py src/freehand/ui.py tests/test_async_shell_steering.py` and `git diff --check` exited 0. Provider schema inspection returned only `bash`. No live model/API calls or test processes remained.
+- **Environment limitation:** `tests/test_web_retry.py` could not run because its six browser fixtures failed setup with `Chrome did not write DevToolsActivePort` for `/snap/bin/chromium`; this browser suite is excluded from the final green command.
+
+### Stage 3 — versioned async patch payload
+
+- **Result:** Complete. Added `patches/freehand/0.1.5/freehand-async-shell.patch`, `patches.async-shell-steering` metadata in the `0.1.5` manifest entry, and `tests/test_async_patch_payload.py`. Existing `/subagents` manifest fields remain intact.
+- **TDD RED/GREEN:** Before the manifest entry, `PYTHONPATH=src pytest -q tests/test_async_patch_payload.py` exited 1 with 2 failures for the missing patch ID. Afterward the same command exited 0 with 2 passed.
+- **Clean application:** On `/tmp/freehand-plan2-patchcheck` at the pinned upstream commit, `git apply --check` exited 0; applying the artifact changed only `src/freehand/runtime/agent.py` and `src/freehand/ui.py`. The async shell scenarios on the applied artifact exited 0 with 10 passed.
+- **Checksums:** Payload `d2842d953d5799011f2ce65f1f89164f68e0de1bdfda0ba17037eb2f30ec23f9`. Source SHA256 (`agent.py`, `ui.py`): `0b518e3ca16cd681bd0204f107400dcc62686e461b53aef1703b69719939abba`, `dbfcd154f081042235c7082825f1cc152f25c08b5f16acfd2ac8a6cff25539e7`. Patched SHA256 (`agent.py`, `ui.py`): `5b2ed4bed98e80e1d1cfebafe786ed9cf6326810c3019a6a185370cb47f12995`, `99422da2c974ff00ad6ca3af6bbd81c2b326f8359f553d7e8ed3fef63620a324`.
+- **Other checks:** `uv tool run --with pyflakes pyflakes tests/test_async_patch_payload.py` and `git diff --check` exited 0. No active FreeHand installation was modified.
+
+### Stage 4 — independent patch selection and transactional patcher
+
+- **Result:** Complete. Manifest schema 2 now stores both `subagents` and `async-shell-steering` as independent patch entries. The patcher supports multi-target validation/composition, per-feature status/apply/restore, legacy schema 1 state migration, and multi-file transactional rollback. The CLI adds `patch`, `restore`, and `status [PATCH_ID]`; `patch-tui` and `restore-tui` remain compatible aliases for `subagents`.
+- **TDD RED:** Before implementation, `PYTHONPATH=src pytest -q tests/test_patcher.py` exited 1 with expected failures for missing multi-patch API/CLI behavior (9 failures, then 10 after adding CLI coverage).
+- **GREEN verification:** `PYTHONPATH=src pytest -q tests/test_patcher.py tests/test_patch_payload.py tests/test_async_patch_payload.py` exited 0 with 25 passed.
+- **Composition and rollback:** Tests cover each patch alone, both apply orders, repeated apply, restoring either patch while the other remains, legacy state migration, unknown IDs, drift, unexpected paths, and byte-for-byte target rollback after a simulated replacement failure. A real-payload localhost check on pinned upstream sources also passed in both API orders, restored each feature independently, and returned all targets byte-for-byte to upstream.
+- **Other checks:** `uv tool run --with pyflakes pyflakes src/freehand_subagent_patch/patcher.py src/freehand_subagent_patch/cli.py tests/test_patcher.py tests/test_patch_payload.py tests/test_async_patch_payload.py`, `python3 -m compileall -q src/freehand_subagent_patch`, and `git diff --check` all exited 0.
+
+### Stage 5 — combined runtime, patcher, and lifecycle verification
+
+- **Repository suite:** `PYTHONPATH=src pytest -q` exited 0 with 51 passed. `python3 -m compileall -q src/freehand_subagent_patch`, `uv tool run --with pyflakes pyflakes src/freehand_subagent_patch`, and `git diff --check` exited 0.
+- **Clean patched copies:** The real patcher/local HTTP catalog verified `subagents-only`, `async-shell-only`, and combined application in both requested orders. Restoring one feature preserved the other; final restoration returned all targets byte-for-byte to pinned upstream. Both combined orders produced identical targets: `ui.py` SHA256 `c907afc820a64b2050c4764b942b7fdc56aeb4b3697e162520a9c16e66eaa72e`, `agent.py` SHA256 `5b2ed4bed98e80e1d1cfebafe786ed9cf6326810c3019a6a185370cb47f12995`. Standalone payload hashes and exact target paths match the manifest.
+- **Focused upstream suites:** Async-only: 100 passed, 1 skipped. Subagents-only: 89 passed, 1 skipped, 1 deselected. Combined in both orders: 99 passed, 1 skipped, 1 deselected. The deselected `test_every_command_is_in_a_help_group_and_in_the_usage_document` passes on clean upstream but fails with the existing `/subagents` UI patch because that patch adds the command to `COMMAND_GROUPS` without adding it to upstream `docs/usage.md`.
+- **Process/API review:** After verification, no test Bash, `sleep`, ACP, or pytest processes remained. Providers were fake; the active FreeHand installation was not changed.
+- **Environment limitation:** Chromium-dependent `tests/test_web_retry.py` fixtures cannot initialize `/snap/bin/chromium` because it does not write `DevToolsActivePort`; this browser setup is unavailable in the environment.
+
+### Stage 6 — patch documentation
+
+- **Result:** Complete. Updated `README.md` and `ARCHITECTURE.md` to document independent `subagents` and `async-shell-steering` selection, applying both together, `patch`/`restore`/`status [PATCH_ID]`, and the `patch-tui`/`restore-tui` aliases. The docs describe interactive-TUI-only, message-triggered Bash backgrounding; FIFO root inbox delivery; deferred tool-call results; completion output, exit status, and duration at a safe boundary; no child-session broadcast; cancellation/close cleanup; and shared-workdir concurrency limits.
+- **Compatibility review:** The docs pin Ubuntu, the official FreeHand `uv tool` installation, version `0.1.5`, and upstream commit `50ffa8842478ff61982d1b2b543fe8486412566c`. Manifest schema 2 and payload paths match the documentation: `subagents` targets `src/freehand/ui.py`; `async-shell-steering` targets `src/freehand/runtime/agent.py` and `src/freehand/ui.py`. CLI examples, aliases, manifest checksums, and artifact target headers were checked by `PYTHONPATH=src python3 /tmp/plan2-doc-verify.py` (exit 0; `CLI examples, aliases, support claims, manifest, payload checksums, and target paths match.`).
+- **Diff review:** Reviewed the final README and architecture changes. `git diff --check` exited 0.
+- **Retained stage 5 caveats:** The existing `/subagents` patch still triggers the documented upstream help/usage test mismatch (`test_every_command_is_in_a_help_group_and_in_the_usage_document`); Chromium-dependent `tests/test_web_retry.py` setup still fails because `/snap/bin/chromium` does not write `DevToolsActivePort`. Both limitations remain recorded above; no active FreeHand installation was changed.
