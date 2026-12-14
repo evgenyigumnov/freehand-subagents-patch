@@ -59,6 +59,11 @@ else:
     (session / "transcript.json").write_text(json.dumps({"items": []}))
     (session / "task.md").write_text(task)
 
+if (options.get("--model") == "qwen4-35b-a3b-130k" and "--effort" in options
+        and options["--effort"] != "xhigh"):
+    print("The reasoning effort of qwen4-35b-a3b-130k cannot be set.", file=sys.stderr)
+    raise SystemExit(2)
+
 print(json.dumps({"type": "session", "id": sid, "path": str(session), "version": "0.1.5"}), flush=True)
 if "HOLD" in task:
     while True:
@@ -112,7 +117,12 @@ def settings_runtime(tmp_path):
         "    info['id'] = target.name\n"
         "    (target / 'session.json').write_text(json.dumps(info))\n"
         "    (target / 'task.md').write_text('forked task')\n"
-        "    return target\n",
+        "    return target\n"
+        "def model_efforts(config, model=None):\n"
+        "    name = model or config.get('model')\n"
+        "    if name == 'qwen4-35b-a3b-130k':\n"
+        "        return ['xhigh'] if config.get('api_base') == 'https://effort-enabled.example/v1' else []\n"
+        "    return ['low', 'medium', 'high']\n",
         encoding="utf-8",
     )
     env = os.environ.copy()
@@ -209,6 +219,52 @@ def test_spawn_does_not_invent_reasoning_effort_when_parent_has_none(settings_ru
         assert spawned["status"] in {"running", "completed"}
         observed = _observe(home, spawned["session_id"])
         assert "--effort" not in observed["args"]
+    finally:
+        client.close()
+
+
+def test_spawn_omits_effort_override_when_freehand_metadata_has_no_levels(settings_runtime):
+    home, _, _, env = settings_runtime
+    client = start_server((home, home / "sessions" / "root-session", env))
+    try:
+        spawned = client.call("spawn_agent", {
+            "task": "Reply with pong.",
+            "model": "qwen4-35b-a3b-130k",
+            "reasoning_effort": "medium",
+        })
+
+        assert spawned["status"] in {"running", "completed"}
+        result = client.call("wait_agent", {"agent_id": spawned["agent_id"], "timeout_s": 5})
+        assert result["status"] == "completed"
+        observed = _observe(home, result["session_id"])
+        assert "--effort" not in observed["args"]
+        assert "FreeHand reports no configurable reasoning-effort levels" in result["warning"]
+        assert "not passing requested value 'medium' as a CLI override" in result["warning"]
+    finally:
+        client.close()
+
+
+def test_spawn_maps_requested_effort_to_a_supported_service_value(settings_runtime):
+    home, root, _, env = settings_runtime
+    config_path = root / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["api_base"] = "https://effort-enabled.example/v1"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    client = start_server((home, root, env))
+    try:
+        spawned = client.call("spawn_agent", {
+            "task": "Reply with pong.",
+            "model": "qwen4-35b-a3b-130k",
+            "reasoning_effort": "medium",
+        })
+        result = client.call("wait_agent", {"agent_id": spawned["agent_id"], "timeout_s": 5})
+
+        assert result["status"] == "completed"
+        observed = _observe(home, result["session_id"])
+        effort_index = observed["args"].index("--effort")
+        assert observed["args"][effort_index + 1] == "xhigh"
+        assert "mapped requested value 'medium' to 'xhigh'" in result["warning"]
     finally:
         client.close()
 

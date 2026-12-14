@@ -94,7 +94,10 @@ and `list_agents`. `spawn_agent` accepts a required `task`, plus optional
 its parent directories when needed. A child receives the task and project
 instructions in a separate FreeHand session. Set `fork_context` to `true` to
 copy the selected FreeHand parent session transcript as context. The server
-cannot read an unrelated MCP host conversation.
+cannot read an unrelated MCP host conversation. The server fits a requested
+reasoning effort to the nearest level FreeHand reports for the model. If the
+service metadata has no levels, it omits the `--effort` CLI override and returns
+a warning; the child uses settings from its FreeHand session configuration.
 
 The server owns each child process group. Stopping or restarting the MCP
 server stops its child agents and records them as stopped. FreeHand's

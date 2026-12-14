@@ -34,11 +34,29 @@ MAX_TASK_CHARS = 512
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 MAX_WAIT_TIMEOUT_S = 30.0
 REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
+REASONING_EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MISSING = object()
 
 
 class SupervisorError(ValueError):
     """An invalid supervisor operation or unavailable FreeHand executable."""
+
+
+def _fit_effort(effort: str, supported: list[str]) -> str:
+    """Match FreeHand's nearest-level rule when the service publishes a non-empty set."""
+    choices = [value for value in supported if value in REASONING_EFFORT_ORDER and value != "none"]
+    if not choices:
+        choices = [value for value in supported if value in REASONING_EFFORT_ORDER]
+    if not choices:
+        return effort
+    requested_index = REASONING_EFFORT_ORDER.index(effort)
+    return min(
+        choices,
+        key=lambda value: (
+            abs(REASONING_EFFORT_ORDER.index(value) - requested_index),
+            -REASONING_EFFORT_ORDER.index(value),
+        ),
+    )
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -360,7 +378,7 @@ class AgentSupervisor:
     def _snapshot(self, record: dict[str, Any]) -> dict[str, Any]:
         visible = ("agent_id", "task", "status", "created_at", "updated_at", "session_id", "session_path",
                    "workdir", "result", "error", "returncode", "agent", "description", "depth",
-                   "parent_id", "max_concurrent")
+                   "parent_id", "max_concurrent", "warning")
         snapshot = {key: record.get(key) for key in visible}
         snapshot["queued_message_count"] = len(record.get("queued_messages") or [])
         task = snapshot.get("task")
@@ -571,6 +589,35 @@ class AgentSupervisor:
             raise SupervisorError("cannot resolve the Python interpreter used by FreeHand.")
         return interpreter
 
+    def _supported_efforts(self, executable: str, config: dict[str, Any]) -> list[str] | None:
+        """Ask this FreeHand installation which reasoning levels its model accepts, without an API request."""
+        try:
+            interpreter = self._python_for(executable)
+        except SupervisorError:
+            return None
+        helper = (
+            "import json, sys; from freehand.session import model_efforts; "
+            "print(json.dumps(model_efforts(json.loads(sys.argv[1]))))"
+        )
+        model_config = {key: config.get(key) for key in ("api_base", "model")}
+        try:
+            completed = subprocess.run(
+                [interpreter, "-c", helper, json.dumps(model_config)],
+                cwd=self.workdir, env=self.environ, check=False, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0:
+            return None
+        try:
+            efforts = json.loads(completed.stdout)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(efforts, list) or not all(isinstance(item, str) for item in efforts):
+            return None
+        return efforts
+
     def _fork_session(self, executable: str) -> Path:
         helper = (
             "import sys; from pathlib import Path; from freehand.session import fork; "
@@ -690,6 +737,27 @@ class AgentSupervisor:
             workdir = record["workdir"]
             fork_context = bool(record.get("fork_context")) and resume_id is None
             config_overrides = dict(record["config_overrides"])
+        if resume_id is None and config_overrides.get("reasoning_effort") is not None:
+            efforts = self._supported_efforts(executable, config_overrides)
+            requested = config_overrides["reasoning_effort"]
+            model = config_overrides.get("model") or "selected model"
+            warning = None
+            if efforts == []:
+                config_overrides["reasoning_effort"] = None
+                warning = (f"FreeHand reports no configurable reasoning-effort levels for model {model!r}; "
+                           f"not passing requested value {requested!r} as a CLI override.")
+            elif efforts is not None:
+                fitted = _fit_effort(requested, efforts)
+                if fitted != requested:
+                    config_overrides["reasoning_effort"] = fitted
+                    warning = (f"FreeHand reports supported reasoning-effort levels {efforts!r} for model {model!r}; "
+                               f"mapped requested value {requested!r} to {fitted!r}.")
+            if warning:
+                with self.condition:
+                    record = self.records[agent_id]
+                    record["config_overrides"]["reasoning_effort"] = config_overrides["reasoning_effort"]
+                    record["warning"] = warning
+                    self._save_locked()
         child_path = self._fork_session(executable) if fork_context else None
         if child_path is not None:
             with self.condition:
