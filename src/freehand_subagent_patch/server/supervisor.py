@@ -31,6 +31,8 @@ except ImportError:  # pragma: no cover - the supported installation is Ubuntu
 ACTIVE_STATUSES = {"starting", "running", "queued", "stopping"}
 MAX_RESULT_CHARS = 8192
 MAX_TASK_CHARS = 512
+DEFAULT_WAIT_TIMEOUT_S = 10.0
+MAX_WAIT_TIMEOUT_S = 30.0
 REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
 _MISSING = object()
 
@@ -813,24 +815,31 @@ class AgentSupervisor:
             return {"agent_id": agent_id, "queued": True, "queued_messages": len(record.get("queued_messages", []))}
 
     def wait(self, agent_id: Any, timeout_s: Any = None) -> dict[str, Any]:
-        timeout = None
-        if timeout_s is not None:
+        if timeout_s is None:
+            timeout = DEFAULT_WAIT_TIMEOUT_S
+        else:
             if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or
                     not math.isfinite(timeout_s) or timeout_s < 0):
                 raise SupervisorError("timeout_s must be a non-negative number.")
-            timeout = float(timeout_s)
-        deadline = None if timeout is None else time.monotonic() + timeout
+            timeout = min(float(timeout_s), MAX_WAIT_TIMEOUT_S)
+        deadline = time.monotonic() + timeout
+        wait_timed_out = False
         with self.condition:
             self._refresh_state_locked()
             record = self._get_record(agent_id)
             while record.get("worker_active"):
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    wait_timed_out = True
                     break
-                self.condition.wait(0.1 if remaining is None else min(0.1, remaining))
+                self.condition.wait(min(0.1, remaining))
                 self._refresh_state_locked()
                 record = self.records[agent_id]
-            return self._snapshot(record)
+            snapshot = self._snapshot(record)
+            if wait_timed_out and record.get("worker_active"):
+                snapshot["wait_timed_out"] = True
+                snapshot["wait_timeout_s"] = timeout
+            return snapshot
 
     def _subtree_ids_locked(self, agent_id: str) -> list[str]:
         root = self.records.get(agent_id)

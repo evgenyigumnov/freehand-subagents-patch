@@ -3,10 +3,15 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
+
+from freehand_subagent_patch.server import supervisor as supervisor_module
+from freehand_subagent_patch.server.protocol import _dispatch_tool
+from freehand_subagent_patch.server.supervisor import AgentSupervisor
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -163,6 +168,18 @@ def test_initialize_and_tools_list_expose_only_mcp_operations(runtime):
         names = {tool["name"] for tool in response["result"]["tools"]}
         assert names == {"spawn_agent", "send_message", "wait_agent", "stop_agent", "list_agents"}
         assert client.call("list_agents") == {"agents": []}
+    finally:
+        client.close()
+
+
+def test_spawn_tool_recommends_stdin_json_for_shell_calls(runtime):
+    client = start_server(runtime)
+    try:
+        tools = client.request("tools/list")["result"]["tools"]
+        spawn = next(tool for tool in tools if tool["name"] == "spawn_agent")
+        description = spawn["description"].lower()
+        assert "freehand mcp call subagents spawn_agent -" in description
+        assert "stdin" in description
     finally:
         client.close()
 
@@ -385,3 +402,34 @@ def test_malformed_json_gets_parse_error_and_server_keeps_running(runtime):
         assert client.call("list_agents") == {"agents": []}
     finally:
         client.close()
+
+
+def test_wait_agent_defaults_to_bounded_poll_and_caps_explicit_timeout(runtime, monkeypatch):
+    _, _, env = runtime
+    monkeypatch.setattr(supervisor_module, "DEFAULT_WAIT_TIMEOUT_S", 0.05, raising=False)
+    monkeypatch.setattr(supervisor_module, "MAX_WAIT_TIMEOUT_S", 0.1, raising=False)
+    supervisor = AgentSupervisor(environ=env, shutdown_grace_s=0.05)
+    spawned = supervisor.spawn("HOLD while checking bounded wait")
+    agent_id = spawned["agent_id"]
+    result = {}
+    done = threading.Event()
+
+    def wait_without_timeout():
+        result.update(_dispatch_tool(supervisor, "wait_agent", {"agent_id": agent_id}))
+        done.set()
+
+    waiter = threading.Thread(target=wait_without_timeout, daemon=True)
+    try:
+        waiter.start()
+        assert done.wait(1), "wait_agent without timeout blocked instead of returning a status snapshot"
+        assert result["status"] == "running"
+        assert result["wait_timed_out"] is True
+        assert result["wait_timeout_s"] == pytest.approx(0.05)
+
+        capped = _dispatch_tool(supervisor, "wait_agent", {"agent_id": agent_id, "timeout_s": 30})
+        assert capped["status"] == "running"
+        assert capped["wait_timed_out"] is True
+        assert capped["wait_timeout_s"] == pytest.approx(0.1)
+    finally:
+        supervisor.shutdown()
+        waiter.join(timeout=3)

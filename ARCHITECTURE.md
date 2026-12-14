@@ -43,7 +43,7 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 
 | Existing source | Verified behavior | Architectural consequence |
 | --- | --- | --- |
-| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and proxy calls through a background daemon. The daemon closes after an idle timeout. | Register the external server with `--persistent`; treat stdio closure as server shutdown and stop its children. |
+| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and proxy calls through a background daemon. The persistent proxy serializes requests and its client timeout defaults to 120 seconds. | Register with `--persistent`; keep blocking tool calls bounded so later status or follow-up calls do not queue behind them, and treat stdio closure as server shutdown. |
 | `src/freehand/cli.py`, `cmd_mcp` | `freehand mcp add NAME -- COMMAND ...` stores a server command; `--persistent` enables the background proxy; `--env NAME=VALUE` accepts `${VAR}` substitutions. `freehand mcp tools` and `freehand mcp call` reach tools from Bash. | The model uses MCP through the existing Bash path. No FreeHand model-tool registration is needed. |
 | `src/freehand/runtime/shellenv.py` and `runtime/agent.py`, `tool_bash` | Bash subprocesses receive `FREEHAND_SESSION` and `FREEHAND_HOME`. | The MCP server command can select and isolate the current FreeHand root session. |
 | `src/freehand/session.py`, `sessions_dir`, `create` | Sessions and transcripts are stored separately under the FreeHand home. A session config contains its workdir and resolved provider/model settings. | The external server can launch independent sessions and default their workdir/model from the selected root session. |
@@ -93,6 +93,8 @@ For the supported FreeHand `0.1.5` release, the catalog pins upstream commit `50
 - Agent Markdown lookup and global depth/concurrency defaults.
 
 The server receives the current FreeHand session through `FREEHAND_SESSION`. It reads that session's config and workdir. Child sessions keep separate transcripts; inherited provider/model settings are passed to the FreeHand CLI before it creates the child. Agent-role instructions are added to the assigned task. A requested full-context fork uses FreeHand's existing `session.fork()` to copy only the selected FreeHand session transcript; the server cannot access a separate MCP host conversation.
+
+`wait_agent` uses a 10-second default wait and caps each request at 30 seconds. When the child is still active, the response carries its current status and `wait_timed_out: true`; callers can poll again. This bound leaves the FreeHand persistent MCP proxy free to handle a later status or follow-up request instead of timing out behind an unbounded wait.
 
 Each child session records its parent, tree root, depth, and concurrency budget. Nested MCP server instances resolve that lineage and share a file-locked ledger keyed by the tree root. This lets depth and concurrency limits apply across the tree and lets stopping an agent or shutting down the root server terminate its descendants' process groups.
 

@@ -58,23 +58,33 @@ freehand mcp tools subagents
 
 The collaboration API is exposed through MCP. From FreeHand, MCP calls use its
 existing Bash path and `freehand mcp call`; no native subagent tools are added
-to the agent loop. For example, start a child task, then use its returned
-`agent_id` to wait for a result:
+to the agent loop. For calls with freeform text, pass the JSON on stdin instead
+of embedding it in a shell-quoted argument. FreeHand reads stdin when the
+arguments argument is `-`:
 
 ```bash
-freehand mcp call subagents spawn_agent \
-  '{"task":"Review the error handling in src/ and report concrete issues."}'
+freehand mcp call subagents spawn_agent - <<'FREEHAND_ARGS_7D4A91'
+{"task":"Review the error handling in src/ and report concrete issues."}
+FREEHAND_ARGS_7D4A91
 
 freehand mcp call subagents list_agents
-freehand mcp call subagents wait_agent \
-  '{"agent_id":"<agent_id-from-spawn_agent>","timeout_s":30}'
+freehand mcp call subagents wait_agent - <<'FREEHAND_ARGS_7D4A91'
+{"agent_id":"<agent_id-from-spawn_agent>","timeout_s":10}
+FREEHAND_ARGS_7D4A91
 ```
+
+`wait_agent` waits 10 seconds by default and caps a request at 30 seconds. If
+the returned status is still `running`, it includes `wait_timed_out: true`;
+call `wait_agent` again to poll. This keeps a long-running child from holding
+FreeHand's persistent MCP proxy while another status or follow-up call is
+needed.
 
 To apply a named agent definition, include its name in the spawn arguments:
 
 ```bash
-freehand mcp call subagents spawn_agent \
-  '{"task":"Review this change for regressions.","agent":"reviewer"}'
+freehand mcp call subagents spawn_agent - <<'FREEHAND_ARGS_7D4A91'
+{"task":"Review this change for regressions.","agent":"reviewer"}
+FREEHAND_ARGS_7D4A91
 ```
 
 The server provides `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`,

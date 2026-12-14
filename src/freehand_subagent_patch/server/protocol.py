@@ -16,7 +16,9 @@ SERVER_INFO = {"name": "freehand-subagents", "version": "0.1.0"}
 TOOLS = [
     {
         "name": "spawn_agent",
-        "description": "Start a child FreeHand session for a task.",
+        "description": ("Start a child FreeHand session for a task. When calling from Bash, pass the JSON on stdin "
+                        "with `freehand mcp call subagents spawn_agent -` and a quoted here-document with a unique "
+                        "delimiter so quotes, shell punctuation, and newlines in task text are preserved."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -49,12 +51,14 @@ TOOLS = [
     },
     {
         "name": "wait_agent",
-        "description": "Wait for a child task or queued follow-up to finish and return its latest result.",
+        "description": ("Wait up to 10 seconds by default (30 seconds maximum) for a child task or queued follow-up. "
+                        "If it is still running, return its current status so another MCP call can be made."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent_id": {"type": "string"},
-                "timeout_s": {"type": "number", "minimum": 0},
+                "timeout_s": {"type": "number", "minimum": 0,
+                              "description": "Optional wait duration in seconds; defaults to 10 and is capped at 30."},
             },
             "required": ["agent_id"],
             "additionalProperties": False,
