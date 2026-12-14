@@ -49,3 +49,12 @@ def test_subagents_command_is_allowed_while_tui_is_busy():
         "BUSY_OK" in hunk and re.search(r'(?m)^\+.*"/subagents"', hunk)
         for hunk in hunks
     ), "/subagents must be added to FreeHand's commands that can run mid-turn"
+
+
+def test_resume_command_is_allowed_while_tui_is_busy():
+    payload = (REPO / _entry()["patch_path"]).read_text(encoding="utf-8")
+    hunks = re.split(r"(?m)(?=^@@ )", payload)
+    assert any(
+        "BUSY_OK" in hunk and re.search(r'(?m)^\+.*"/resume"', hunk)
+        for hunk in hunks
+    ), "/resume must be added to FreeHand's commands that can run mid-turn"

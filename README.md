@@ -160,8 +160,9 @@ concurrent agents in the tree.
 
 Both patches are optional. The `subagents` patch adds a `/subagents` command
 to list child tasks and statuses and open a selected child session. The
-command is available while the root agent is busy, so child status can be
-inspected during a long-running Bash call. The
+`/subagents` and `/resume` are available while an agent is busy, so child
+status can be inspected or the active session can be switched during a
+long-running Bash call. The
 `async-shell-steering` patch changes only interactive TUI sessions: an
 agent-issued Bash command stays synchronous unless a user message arrives
 while it is running. Each feature can be applied alone, or both can be applied

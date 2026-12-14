@@ -118,7 +118,7 @@ When it calls FreeHand's persistent MCP client, the UI temporarily supplies the 
 
 The TUI does not spawn, stop, or message children directly. The MCP server owns those operations. The patch must not add provider tool schemas or dispatch branches.
 
-`/subagents` is allowed while the root agent is busy, so the TUI can query child status during a long-running Bash call instead of returning the command to the input for later.
+`/subagents` and `/resume` are allowed while an agent is busy, so the TUI can query child status or switch sessions during a long-running Bash call instead of returning the command to the input for later.
 
 ### Async shell-steering patch
 
