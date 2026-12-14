@@ -118,6 +118,8 @@ When it calls FreeHand's persistent MCP client, the UI temporarily supplies the 
 
 The TUI does not spawn, stop, or message children directly. The MCP server owns those operations. The patch must not add provider tool schemas or dispatch branches.
 
+`/subagents` is allowed while the root agent is busy, so the TUI can query child status during a long-running Bash call instead of returning the command to the input for later.
+
 ### Async shell-steering patch
 
 This patch targets the interactive terminal session only. `Agent.async_shell_steering` defaults to false and `Interactive` opts in; web, desktop, ACP, headless, and other non-interactive Agent paths retain synchronous Bash behavior. The patch does not add direct model tools or broadcast chat messages to child sessions.

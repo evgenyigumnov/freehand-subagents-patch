@@ -7,11 +7,11 @@
         "subagents": {
           "upstream_commit": "50ffa8842478ff61982d1b2b543fe8486412566c",
           "patch_path": "patches/freehand/0.1.5/freehand-subagents.patch",
-          "patch_sha256": "bcd85c1bd040e34dc25d32ca66315a10e263cd4e1c8b6da85bfe13d12de4cf86",
+          "patch_sha256": "3def6060b24d5c871fb35ce5c3077b2adc028c2ae27747e9a2f37234e35e70a8",
           "files": {
             "src/freehand/ui.py": {
               "source_sha256": "dbfcd154f081042235c7082825f1cc152f25c08b5f16acfd2ac8a6cff25539e7",
-              "patched_sha256": "156b0fac368b91e3de86fb49273bb421eac9b52e7db3a9e615c8026438036590"
+              "patched_sha256": "51efecc1b1dca0f26b6cb48e2bbd52185da8c62f2fd1414c024ae1ffc8c3ba5e"
             }
           }
         },

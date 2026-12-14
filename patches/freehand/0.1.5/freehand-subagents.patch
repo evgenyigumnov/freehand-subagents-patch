@@ -1,17 +1,37 @@
 diff --git a/src/freehand/ui.py b/src/freehand/ui.py
-index 93ec412..75e5983 100644
+index 93ec412..0ec9f0f 100644
 --- a/src/freehand/ui.py
 +++ b/src/freehand/ui.py
-@@ -64,2 +64,3 @@ COMMAND_GROUPS = [
+@@ -62,6 +62,7 @@ COMMAND_GROUPS = [
+     ("Session", {
+         "/new": "start a new session in this directory",
          "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
 +        "/subagents": "inspect and open child Freehand sessions",
          "/rename": "give this session a title",
-@@ -2570,2 +2571,4 @@ class Interactive:
+         "/status": "model, credentials, context and cost of this session",
+         "/quit": "leave (Ctrl-D also works)",
+@@ -1266,7 +1267,7 @@ class Interactive:
+     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
+ 
+     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
+-               "/mouse"}
++               "/mouse", "/subagents"}
+ 
+     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
+                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
+@@ -2568,6 +2569,8 @@ class Interactive:
+             self.logout()
+         elif cmd == "/mcp":
              self.mcp(arg)
 +        elif cmd == "/subagents":
 +            self.subagents()
          elif cmd == "/diff":
-@@ -2795,1 +2798,104 @@ class Interactive:
+             self.diff(arg)
+         elif cmd == "/copy":
+@@ -2792,6 +2795,109 @@ class Interactive:
+         if session.credentials_problem(self.agent.cfg):
+             self.say("This session has nothing to sign requests with now: /login.", "warn")
+ 
 +    # ---- /subagents, /mcp, /diff, /copy ---------------------------------------------------------------------------- #
 +    def subagents(self) -> None:
 +        """List and open the child sessions managed by the optional subagents MCP server."""
@@ -116,3 +136,5 @@ index 93ec412..75e5983 100644
 +        self.say(f"Opened subagent {agent_id} ({status}); /resume switches sessions (ctrl+a shows every folder).", "dim")
 +
      # ---- /mcp, /diff, /copy ---------------------------------------------------------------------------------------- #
+     def mcp(self, arg: str = "") -> None:
+         """The person's MCP servers; one of them, asked for its tools. Looking only: the model reaches a server from
