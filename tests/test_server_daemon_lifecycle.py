@@ -1,4 +1,4 @@
-"""Shared isolated tmux runtime for supervisor lifecycle E2E cases."""
+"""Lifecycle scenarios for detached supervisor daemons."""
 
 import json
 import os
@@ -10,13 +10,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
+from freehand_subagent_patch.server import supervisor_service
 from freehand_subagent_patch.server.ipc import IPCRemoteError, call_tool, health_check
-from freehand_subagent_patch.server.tmux_service import TmuxServiceError
-from freehand_subagent_patch.server import tmux_service
 from test_server_protocol import _create_runtime, _eventually, _pid_is_running, start_server
 
 
@@ -41,27 +39,12 @@ def _unix_sockets(home):
 
 
 def _ensure_service(env):
-    from freehand_subagent_patch.server.tmux_service import ensure_service
-
-    return ensure_service(environ=env)
+    return supervisor_service.ensure_service(environ=env)
 
 
-def _tmux(env, server_name, *arguments):
-    tmux = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
-    command_env = env.copy()
-    command_env.pop("TMUX", None)
-    return subprocess.run([str(tmux), "-L", server_name, *arguments], env=command_env,
-                          text=True, capture_output=True, timeout=3, check=False)
-
-
-def _session_exists(env, handle):
-    return _tmux(env, handle.tmux_server_name, "has-session", "-t", handle.tmux_session_name).returncode == 0
-
-
-def test_service_starts_detached_daemon_with_private_bootstrap(isolated_runtime):
+def test_service_starts_detached_daemon_with_private_socket_and_log(isolated_runtime):
     home, root, env = isolated_runtime
-    env["TMUX"] = "user-default:1.0"
-    env["PROVIDER_SECRET_FOR_TEST"] = "stage3-secret-value"
+    env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "5"
 
     handle = _ensure_service(env)
 
@@ -69,71 +52,48 @@ def test_service_starts_detached_daemon_with_private_bootstrap(isolated_runtime)
     assert handle.socket_path.is_socket()
     assert stat.S_IMODE(handle.socket_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(handle.socket_path.parent.stat().st_mode) == 0o700
-    assert not list(home.rglob("bootstrap-*.json")), "daemon did not remove its environment bootstrap"
+    assert not list(home.rglob("bootstrap-*.json"))
 
     health = health_check(handle.socket_path, timeout_s=2)
     assert health["session_path"] == str(root.resolve())
     assert health["service_key"] == handle.service_key
-    assert _session_exists(env, handle)
-
-    log_path = Path(env["FREEHAND_TEST_TMUX_LOG"])
-    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-    assert rows and all("-L" in row["args"] for row in rows)
-    assert all(row["args"][row["args"].index("-L") + 1] not in {"default", "my"} for row in rows)
-    assert all(not row["tmux_env_present"] for row in rows), "TMUX leaked into a service command environment"
-    assert all("stage3-secret-value" not in repr(row["args"]) for row in rows)
-
-    panes = _tmux(env, handle.tmux_server_name, "list-panes", "-t", handle.tmux_session_name,
-                  "-F", "#{pane_start_command}")
-    assert panes.returncode == 0 and panes.stdout.strip()
-    assert "stage3-secret-value" not in panes.stdout
-
-    global_env = _tmux(env, handle.tmux_server_name, "show-environment", "-g")
-    assert "stage3-secret-value" not in global_env.stdout
+    assert os.getsid(health["pid"]) == health["pid"]
+    assert stat.S_IMODE((handle.socket_path.parent / "daemon.log").stat().st_mode) == 0o600
 
 
-def test_service_reports_missing_or_too_old_tmux(isolated_runtime, monkeypatch):
+def test_service_starts_when_path_has_no_external_commands(isolated_runtime, tmp_path):
     _, _, env = isolated_runtime
-    monkeypatch.setattr(tmux_service.shutil, "which", lambda *_args, **_kwargs: None)
-    with pytest.raises(TmuxServiceError, match="tmux is required"):
-        tmux_service.ensure_service(environ=env)
+    no_external_commands = tmp_path / "empty-path"
+    no_external_commands.mkdir()
+    env["PATH"] = str(no_external_commands)
 
-    monkeypatch.setattr(tmux_service.shutil, "which", lambda *_args, **_kwargs: "/fake/tmux")
-    monkeypatch.setattr(
-        tmux_service.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="tmux 2.5\n", stderr=""),
-    )
-    with pytest.raises(TmuxServiceError, match="tmux 2.6 or newer is required"):
-        tmux_service.ensure_service(environ=env)
+    handle = _ensure_service(env)
+
+    assert call_tool(handle.socket_path, "list_agents", {}) == {"agents": []}
+    assert os.getsid(health_check(handle.socket_path, timeout_s=2)["pid"]) > 0
 
 
 def test_service_reuses_daemon_and_idle_restart_keeps_tree_owner_id(isolated_runtime):
-    home, _, env = isolated_runtime
+    _, _, env = isolated_runtime
     env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "0.25"
 
     first = _ensure_service(env)
     first_health = health_check(first.socket_path, timeout_s=2)
     second = _ensure_service(env)
+    second_health = health_check(second.socket_path, timeout_s=2)
     assert second.socket_path == first.socket_path
-    assert second.tmux_session_name == first.tmux_session_name
-    assert health_check(second.socket_path, timeout_s=2)["tree_owner_id"] == first_health["tree_owner_id"]
-
-    log_path = Path(env["FREEHAND_TEST_TMUX_LOG"])
-    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-    starts = [row for row in rows if "new-session" in row["args"]]
-    assert len(starts) == 1, f"one session started more than one daemon: {starts!r}"
-    assert _eventually(lambda: not _session_exists(env, first), timeout=5), "idle daemon did not exit"
+    assert second_health["pid"] == first_health["pid"]
+    assert second_health["tree_owner_id"] == first_health["tree_owner_id"]
+    assert _eventually(lambda: not _pid_is_running(first_health["pid"]), timeout=5), "idle daemon did not exit"
 
     restarted = _ensure_service(env)
     restarted_health = health_check(restarted.socket_path, timeout_s=2)
-    assert restarted.tmux_session_name == first.tmux_session_name
+    assert restarted_health["pid"] != first_health["pid"]
     assert restarted_health["tree_owner_id"] == first_health["tree_owner_id"]
-    assert _session_exists(env, restarted)
 
 
 def test_concurrent_service_startup_creates_only_one_daemon(isolated_runtime):
-    home, _, env = isolated_runtime
+    _, _, env = isolated_runtime
     env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "5"
     handles = []
     errors = []
@@ -153,11 +113,7 @@ def test_concurrent_service_startup_creates_only_one_daemon(isolated_runtime):
     assert not errors, errors
     assert all(not worker.is_alive() for worker in workers)
     assert len({handle.socket_path for handle in handles}) == 1
-    assert len({handle.tmux_session_name for handle in handles}) == 1
-    rows = [json.loads(line) for line in Path(env["FREEHAND_TEST_TMUX_LOG"]).read_text().splitlines()]
-    starts = [row for row in rows if "new-session" in row["args"]]
-    assert len(starts) == 1, f"concurrent startup launched duplicate daemon sessions: {starts!r}"
-    assert _session_exists(env, handles[0])
+    assert len({health_check(handle.socket_path, timeout_s=2)["pid"] for handle in handles}) == 1
 
 
 def test_interprocess_service_startup_lock_creates_only_one_daemon(isolated_runtime):
@@ -165,10 +121,9 @@ def test_interprocess_service_startup_lock_creates_only_one_daemon(isolated_runt
     env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "5"
     script = (
         "import json; "
-        "from freehand_subagent_patch.server.tmux_service import ensure_service; "
+        "from freehand_subagent_patch.server.supervisor_service import ensure_service; "
         "handle = ensure_service(); "
-        "print(json.dumps({'socket_path': str(handle.socket_path), "
-        "'session_name': handle.tmux_session_name}))"
+        "print(json.dumps({'socket_path': str(handle.socket_path)}))"
     )
 
     def start_service():
@@ -181,17 +136,15 @@ def test_interprocess_service_startup_lock_creates_only_one_daemon(isolated_runt
     assert all(result.returncode == 0 for result in results), [result.stderr for result in results]
     handles = [json.loads(result.stdout) for result in results]
     assert len({handle["socket_path"] for handle in handles}) == 1
-    assert len({handle["session_name"] for handle in handles}) == 1
-
-    rows = [json.loads(line) for line in Path(env["FREEHAND_TEST_TMUX_LOG"]).read_text().splitlines()]
-    starts = [row for row in rows if "new-session" in row["args"]]
-    assert len(starts) == 1, f"concurrent processes launched duplicate daemon sessions: {starts!r}"
+    service_pid = health_check(handles[0]["socket_path"], timeout_s=2)["pid"]
+    assert service_pid > 1
 
 
-def test_active_child_survives_idle_window_and_tmux_session_shutdown_cleans_it(isolated_runtime):
+def test_active_child_survives_idle_window_and_daemon_shutdown_cleans_it(isolated_runtime):
     home, _, env = isolated_runtime
     env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "0.2"
     handle = _ensure_service(env)
+    daemon_pid = health_check(handle.socket_path, timeout_s=2)["pid"]
     spawned = call_tool(handle.socket_path, "spawn_agent", {"task": "HOLD while supervisor is idle"})
     pid_file = home / (spawned["session_id"] + ".grandchild.pid")
     assert _eventually(pid_file.exists), "fake child did not start"
@@ -199,41 +152,16 @@ def test_active_child_survives_idle_window_and_tmux_session_shutdown_cleans_it(i
 
     time.sleep(0.7)
     assert _pid_is_running(grandchild), "daemon idle monitor stopped active child work"
-    assert _session_exists(env, handle), "daemon exited while it still owned active work"
+    assert _pid_is_running(daemon_pid), "daemon exited while it still owned active work"
     rows = call_tool(handle.socket_path, "list_agents", {})["agents"]
     assert next(item for item in rows if item["agent_id"] == spawned["agent_id"])["status"] == "running"
 
-    killed = _tmux(env, handle.tmux_server_name, "kill-session", "-t", handle.tmux_session_name)
-    assert killed.returncode == 0, killed.stderr
+    os.kill(daemon_pid, signal.SIGTERM)
     assert _eventually(lambda: not _pid_is_running(grandchild), timeout=5), (
-        "tmux session SIGHUP did not clean up the owned process group"
+        "graceful daemon shutdown did not clean up the owned process group"
     )
     state_path = next((home / "subagents").rglob("state.json"))
     assert _eventually(lambda: json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped")
-
-
-def test_killing_dedicated_tmux_server_cleans_active_children_without_default_server_calls(isolated_runtime):
-    home, _, env = isolated_runtime
-    env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "30"
-    handle = _ensure_service(env)
-    spawned = call_tool(handle.socket_path, "spawn_agent", {"task": "HOLD while dedicated server stops"})
-    pid_file = home / (spawned["session_id"] + ".grandchild.pid")
-    assert _eventually(pid_file.exists), "fake child did not start"
-    grandchild = int(pid_file.read_text())
-    state_path = next((home / "subagents").rglob("state.json"))
-
-    killed = _tmux(env, handle.tmux_server_name, "kill-server")
-    assert killed.returncode == 0, killed.stderr
-    assert _eventually(lambda: not _pid_is_running(grandchild), timeout=5), (
-        "killing the dedicated tmux server did not clean up the owned process group"
-    )
-    assert _eventually(lambda: json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped")
-
-    rows = [json.loads(line) for line in Path(env["FREEHAND_TEST_TMUX_LOG"]).read_text().splitlines()]
-    commands = [row["args"] for row in rows]
-    assert all("-L" in args for args in commands)
-    assert all(args[args.index("-L") + 1] == handle.tmux_server_name for args in commands)
-    assert any("kill-server" in args for args in commands)
 
 
 def test_daemon_restart_reaps_process_groups_owned_by_dead_pid(isolated_runtime):
@@ -247,11 +175,12 @@ def test_daemon_restart_reaps_process_groups_owned_by_dead_pid(isolated_runtime)
     daemon_pid = health_check(first.socket_path, timeout_s=2)["pid"]
 
     os.kill(daemon_pid, signal.SIGKILL)
-    assert _eventually(lambda: not _session_exists(env, first), timeout=5), "tmux kept a dead daemon session"
+    assert _eventually(lambda: not _pid_is_running(daemon_pid), timeout=5), "hard-killed daemon remained alive"
     assert _pid_is_running(grandchild), "test did not leave an orphan to be recovered"
 
     restarted = _ensure_service(env)
-    assert restarted.tmux_session_name == first.tmux_session_name
+    restarted_health = health_check(restarted.socket_path, timeout_s=2)
+    assert restarted_health["pid"] != daemon_pid
     assert _eventually(lambda: not _pid_is_running(grandchild), timeout=5), (
         "startup did not reap the process group from the dead supervisor generation"
     )
@@ -280,7 +209,7 @@ def test_root_and_nested_daemons_share_limits_tree_identity_and_shutdown(isolate
     nested_env["FREEHAND_SESSION"] = str(nested_session)
     nested_service = _ensure_service(nested_env)
     second = call_tool(nested_service.socket_path, "spawn_agent", {"task": "HOLD nested branch"})
-    assert nested_service.tmux_session_name != root_service.tmux_session_name
+    assert nested_service.socket_path != root_service.socket_path
     root_health = health_check(root_service.socket_path, timeout_s=2)
     nested_health = health_check(nested_service.socket_path, timeout_s=2)
     assert root_health["tree_owner_id"] == nested_health["tree_owner_id"]
@@ -291,8 +220,7 @@ def test_root_and_nested_daemons_share_limits_tree_identity_and_shutdown(isolate
     pid_files = [home / (item["session_id"] + ".grandchild.pid") for item in (first, second)]
     assert _eventually(lambda: all(path.exists() for path in pid_files))
     pids = [int(path.read_text()) for path in pid_files]
-    killed = _tmux(env, root_service.tmux_server_name, "kill-session", "-t", root_service.tmux_session_name)
-    assert killed.returncode == 0, killed.stderr
+    os.kill(root_health["pid"], signal.SIGTERM)
     assert _eventually(lambda: all(not _pid_is_running(pid) for pid in pids), timeout=5), (
         "root daemon shutdown did not stop nested process groups"
     )
@@ -303,37 +231,23 @@ def test_root_and_nested_daemons_share_limits_tree_identity_and_shutdown(isolate
     ))
 
 
-def test_tools_call_starts_private_ipc_and_detached_tmux_daemon(isolated_runtime):
+def test_tools_call_starts_daemon_without_external_commands(isolated_runtime, tmp_path):
     home, _, env = isolated_runtime
     env["FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S"] = "5"
-    client = start_server(isolated_runtime)
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    env["PATH"] = str(empty_path)
+    client = start_server(isolated_runtime, env=env)
     try:
         assert client.call("list_agents") == {"agents": []}
         assert _eventually(lambda: bool(_unix_sockets(home))), (
             "tools/call returned without creating the per-session Unix IPC socket"
         )
         socket_path = _unix_sockets(home)[0]
+        health = health_check(socket_path, timeout_s=2)
         assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
         assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
-
-        log_path = Path(env["FREEHAND_TEST_TMUX_LOG"])
-        assert _eventually(log_path.exists), "tools/call did not start a tmux supervisor service"
-        commands = [json.loads(line)["args"] for line in log_path.read_text(encoding="utf-8").splitlines()]
-        starts = [args for args in commands if "new-session" in args or "new" in args]
-        assert starts, f"no tmux session was started: {commands!r}"
-        assert all("-L" in args for args in commands)
-        assert all(args[args.index("-L") + 1] not in {"default", "my"} for args in commands)
-        assert any("-d" in args for args in starts)
-
         client.close()
-        name = next(args[args.index("-L") + 1] for args in starts)
-        tmux = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
-        listed = subprocess.run(
-            [str(tmux), "-L", name, "list-sessions", "-F", "#{session_name}"],
-            env=env, text=True, capture_output=True, timeout=3, check=False,
-        )
-        assert listed.returncode == 0 and listed.stdout.strip(), (
-            "adapter EOF removed the detached supervisor session"
-        )
+        assert _pid_is_running(health["pid"]), "adapter EOF stopped the detached supervisor daemon"
     finally:
         client.close()

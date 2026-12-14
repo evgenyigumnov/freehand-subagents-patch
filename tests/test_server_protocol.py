@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from freehand_subagent_patch.server import supervisor as supervisor_module
+from freehand_subagent_patch.server.ipc import IPCError, health_check
 from freehand_subagent_patch.server.protocol import _dispatch_tool
 from freehand_subagent_patch.server.supervisor import AgentSupervisor
 
@@ -145,71 +147,40 @@ def _create_runtime(tmp_path, *, short_home=False):
     env["PATH"] = str(fake.parent) + os.pathsep + env.get("PATH", "")
     env["FREEHAND_HOME"] = str(home)
     env["FREEHAND_SESSION"] = str(root)
-    cleanup_tmux = _install_isolated_tmux(tmp_path, env)
+    env.setdefault("FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S", "0.2")
 
     def cleanup():
-        cleanup_tmux()
+        _cleanup_supervisor_daemons(home)
         if short_home:
             shutil.rmtree(home, ignore_errors=True)
 
     return (home, root, env), cleanup
 
 
-def _install_isolated_tmux(tmp_path, env):
-    """Make tmux calls in this test fail closed unless they use an isolated -L server."""
-    tmux_binary = shutil.which("tmux")
-    if not tmux_binary:
-        pytest.skip("tmux is required for supervisor lifecycle scenarios")
-    # Keep the UNIX socket below Linux's sockaddr_un limit even when pytest gives
-    # this test a deeply nested temporary directory.
-    socket_dir = tmp_path.parent / ("tm-" + uuid.uuid4().hex[:8])
-    socket_dir.mkdir(mode=0o700)
-    socket_dir.chmod(0o700)
-    command_log = tmp_path / "tmux-commands.jsonl"
-    wrapper = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
-    wrapper.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
-        f"real = {tmux_binary!r}\n"
-        f"log_path = {str(command_log)!r}\n"
-        "args = sys.argv[1:]\n"
-        "if args == ['-V']:\n"
-        "    os.execv(real, [real, *args])\n"
-        "try:\n"
-        "    index = args.index('-L')\n"
-        "    name = args[index + 1]\n"
-        "except (ValueError, IndexError):\n"
-        "    raise SystemExit(97)\n"
-        "if name in {'default', 'my'}:\n"
-        "    raise SystemExit(98)\n"
-        "with open(log_path, 'a', encoding='utf-8') as stream:\n"
-        "    stream.write(json.dumps({'args': args, 'tmux_env_present': 'TMUX' in os.environ}) + '\\n')\n"
-        "os.execv(real, [real, *args])\n",
-        encoding="utf-8",
-    )
-    wrapper.chmod(0o755)
-    env["TMUX_TMPDIR"] = str(socket_dir)
-    env["FREEHAND_TEST_TMUX_LOG"] = str(command_log)
-    env.setdefault("FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S", "0.2")
-
-    def cleanup():
-        cleanup_env = env.copy()
-        cleanup_env.pop("TMUX", None)
-        names = set()
-        if command_log.exists():
-            for line in command_log.read_text(encoding="utf-8").splitlines():
-                try:
-                    args = json.loads(line)["args"]
-                    names.add(args[args.index("-L") + 1])
-                except (ValueError, KeyError, IndexError, json.JSONDecodeError):
-                    continue
-        for name in names:
-            # The directory is unique to this test and every cleanup command is namespaced.
-            subprocess.run([tmux_binary, "-L", name, "kill-server"], env=cleanup_env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-        shutil.rmtree(socket_dir, ignore_errors=True)
-
-    return cleanup
+def _cleanup_supervisor_daemons(home):
+    service_dir = home / "subagents" / "svc"
+    if not service_dir.exists():
+        return
+    daemon_pids = set()
+    for socket_path in service_dir.glob("*/s"):
+        try:
+            daemon_pids.add(health_check(socket_path, timeout_s=0.2)["pid"])
+        except (IPCError, OSError, KeyError, TypeError):
+            continue
+    for pid in daemon_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + 5
+    while daemon_pids and time.monotonic() < deadline:
+        daemon_pids = {pid for pid in daemon_pids if _pid_is_running(pid)}
+        time.sleep(0.02)
+    for pid in daemon_pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def start_server(runtime, *, env=None, initialize=True):
@@ -232,17 +203,21 @@ def _eventually(predicate, timeout=3):
 
 def _pid_is_running(pid):
     try:
-        os.kill(pid, 0)
+        status = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
     except ProcessLookupError:
         return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    fields = status[status.rfind(")") + 2 :].split()
+    if fields and fields[0] == "Z":
+        return False
     return True
-
-
-def _tmux_command_rows(env):
-    path = env.get("FREEHAND_TEST_TMUX_LOG")
-    if not path or not Path(path).exists():
-        return []
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
 
 
 def test_initialize_ping_and_tools_list_need_no_session_or_daemon(runtime):
@@ -259,7 +234,6 @@ def test_initialize_ping_and_tools_list_need_no_session_or_daemon(runtime):
         assert {tool["name"] for tool in tools} == {
             "spawn_agent", "send_message", "wait_agent", "stop_agent", "list_agents",
         }
-        assert _tmux_command_rows(env) == []
     finally:
         client.close()
 
@@ -276,7 +250,6 @@ def test_tools_call_validates_unknown_name_and_extra_arguments_before_startup(ru
         assert "unknown MCP tool" in unknown["content"][0]["text"]
         assert extra["isError"] is True
         assert "unexpected argument" in extra["content"][0]["text"]
-        assert _tmux_command_rows(env) == []
     finally:
         client.close()
 
@@ -290,37 +263,22 @@ def test_tools_call_returns_useful_error_when_session_service_cannot_start(runti
         result = client.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
         assert result["isError"] is True
         assert "FREEHAND_SESSION is required" in result["content"][0]["text"]
-        assert _tmux_command_rows(env) == []
     finally:
         client.close()
 
 
-def test_tools_call_returns_useful_error_when_tmux_is_missing_or_unsupported(runtime, tmp_path):
+def test_tools_call_starts_supervisor_without_external_process_manager(runtime, tmp_path):
     _, _, env = runtime
-    missing_env = env.copy()
-    missing_path = tmp_path / "without-tmux"
-    missing_path.mkdir()
-    missing_env["PATH"] = str(missing_path)
-    missing = start_server(runtime, env=missing_env)
+    no_external_tools = tmp_path / "no-external-tools"
+    no_external_tools.mkdir()
+    env = env.copy()
+    env["PATH"] = str(no_external_tools)
+    client = start_server(runtime, env=env)
     try:
-        result = missing.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
-        assert result["isError"] is True
-        assert "tmux is required" in result["content"][0]["text"]
+        result = client.call("list_agents")
+        assert result == {"agents": []}
     finally:
-        missing.close()
-
-    _, _, supported_env = runtime
-    supported_env = supported_env.copy()
-    wrapper = Path(supported_env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
-    wrapper.write_text("#!/bin/sh\necho 'tmux 1.8'\n", encoding="utf-8")
-    wrapper.chmod(0o755)
-    unsupported = start_server(runtime, env=supported_env)
-    try:
-        result = unsupported.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
-        assert result["isError"] is True
-        assert "tmux 2.6 or newer is required" in result["content"][0]["text"]
-    finally:
-        unsupported.close()
+        client.close()
 
 
 def test_initialize_and_tools_list_expose_only_mcp_operations(runtime):
@@ -403,28 +361,23 @@ def test_invalid_tool_arguments_are_reported_as_tool_errors(runtime):
         client.close()
 
 
-def test_tools_call_starts_isolated_tmux_daemon_and_uses_its_ipc_socket(runtime):
+def test_tools_call_starts_detached_daemon_and_uses_its_ipc_socket(runtime):
     home, _, env = runtime
     client = start_server(runtime)
-    spawned = None
     try:
-        spawned = client.call("spawn_agent", {"task": "HOLD while checking service routing"})
-        assert spawned["status"] == "running"
+        assert client.call("list_agents") == {"agents": []}
         service_sockets = list((home / "subagents" / "svc").glob("*/s"))
         assert len(service_sockets) == 1 and service_sockets[0].is_socket()
-        rows = _tmux_command_rows(env)
-        assert rows
-        assert all("-L" in row["args"] for row in rows)
-        assert all(row["args"][row["args"].index("-L") + 1] == "freehand-subagents-supervisor" for row in rows)
-        assert all(row["tmux_env_present"] is False for row in rows)
-        assert any("new-session" in row["args"] for row in rows)
-        assert all(row["args"][row["args"].index("-L") + 1] not in {"default", "my"} for row in rows)
+        socket_path = service_sockets[0]
+        health = health_check(socket_path, timeout_s=2)
+        daemon_pid = health["pid"]
+        assert health["session_path"] == str(Path(env["FREEHAND_SESSION"]).resolve())
+        assert os.getsid(daemon_pid) == daemon_pid
+        assert stat.S_IMODE(socket_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
+        client.close()
+        assert _pid_is_running(daemon_pid), "adapter EOF stopped the detached supervisor daemon"
     finally:
-        if spawned is not None and client.process.poll() is None:
-            try:
-                client.call("stop_agent", {"agent_id": spawned["agent_id"]})
-            except (BrokenPipeError, OSError):
-                pass
         client.close()
 
 
@@ -524,17 +477,20 @@ def test_adapter_disconnect_does_not_stop_agent_and_new_adapter_can_stop_it(runt
     try:
         assert _eventually(pid_file.exists)
         grandchild = int(pid_file.read_text())
+        socket_path = next((home / "subagents" / "svc").glob("*/s"))
+        daemon_pid = health_check(socket_path, timeout_s=2)["pid"]
         first.close()
         assert _pid_is_running(grandchild), "adapter EOF stopped its active child process group"
+        assert _pid_is_running(daemon_pid), "adapter EOF stopped the detached supervisor daemon"
 
         second = start_server(runtime)
         listed = second.call("list_agents")["agents"]
         row = next(item for item in listed if item["agent_id"] == spawned["agent_id"])
         assert row["status"] == "running"
+        socket_path = next((home / "subagents" / "svc").glob("*/s"))
+        assert health_check(socket_path, timeout_s=2)["pid"] == daemon_pid
         assert second.call("stop_agent", {"agent_id": spawned["agent_id"]})["status"] == "stopped"
         assert _eventually(lambda: not _pid_is_running(grandchild))
-        starts = [row for row in _tmux_command_rows(runtime[2]) if "new-session" in row["args"]]
-        assert len(starts) == 1, "a fresh adapter started a duplicate supervisor daemon"
     finally:
         if second is not None:
             second.close()

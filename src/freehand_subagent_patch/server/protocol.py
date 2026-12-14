@@ -9,7 +9,7 @@ from typing import Any
 
 from .ipc import IPCError, call_tool
 from .supervisor import AgentSupervisor, SupervisorError
-from .tmux_service import TmuxServiceError, ensure_service
+from .supervisor_service import SupervisorServiceError, ensure_service
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -179,7 +179,7 @@ def _handle(request: Any) -> dict[str, Any] | None:
             service = ensure_service()
             result = call_tool(service.socket_path, name, arguments)
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(result)}
-        except (SupervisorError, IPCError, TmuxServiceError) as exc:
+        except (SupervisorError, IPCError, SupervisorServiceError) as exc:
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(str(exc), is_error=True)}
         except Exception as exc:  # noqa: BLE001
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result("server error: " + str(exc), is_error=True)}

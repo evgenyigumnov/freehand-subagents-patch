@@ -8,7 +8,6 @@ lifecycle, migration, and troubleshooting for the standalone MCP server.
 Requirements:
 
 - Python 3.9 or newer
-- tmux 2.6 or newer
 - An installed FreeHand command available as `freehand`
 
 The package has no runtime dependencies. From a checkout of this repository,
@@ -64,18 +63,17 @@ For a tool call, the path is:
 5. The daemon's supervisor performs the operation and, when needed, starts or
    resumes a child FreeHand session.
 
-The dedicated tmux server is named `freehand-subagents-supervisor`. The
-service uses a distinct tmux session for each FreeHand session and does not
-use the user's default tmux server. Root and nested sessions have separate
-daemons but share their tree's state ledger and limits.
+The service launches a detached daemon in a new OS process session for each
+FreeHand session. Root and nested sessions have separate daemons but share
+their tree's state ledger and limits.
 
 This server does not add native subagent tools to FreeHand's model loop. The
 model still has FreeHand's normal `bash` tool and reaches MCP through the
 existing `freehand mcp` commands.
 
 FreeHand's `--persistent` option is optional. It changes how FreeHand manages
-the stdio adapter proxy; it is not needed to keep the separate tmux supervisor
-alive while it owns child work.
+the stdio adapter proxy; it is not needed to keep the supervisor alive while
+it owns child work.
 
 ## MCP tools
 
@@ -191,9 +189,9 @@ not a copy of the parent's transcript. Set `fork_context` to `true` to copy
 the selected FreeHand parent session's transcript. The server cannot read an
 unrelated MCP host conversation.
 
-Nested children run under separate session daemons in the same dedicated tmux
-server. Their records, depth, and concurrency are tracked in a shared tree
-ledger so the limits apply across the tree.
+Nested children run under separate session daemons. Their records, depth, and
+concurrency are tracked in a shared tree ledger so the limits apply across the
+tree.
 
 ## Configuration
 
@@ -271,18 +269,22 @@ records terminal statuses, closes IPC, removes its socket, and exits.
 
 The daemon uses a private Unix socket under
 `$FREEHAND_HOME/subagents/svc/`; its service directory is mode `0700` and the
-socket is mode `0600`. Startup is serialized per FreeHand session. The daemon
-environment is passed through a temporary private bootstrap file that is
-removed after loading. The service uses the dedicated tmux server namespace
-and does not use the default tmux server.
+socket and diagnostic log are mode `0600`. Startup is serialized per FreeHand
+session. The daemon inherits the FreeHand environment directly and runs in a
+new OS process session, independently of the stdio adapter.
 
-Normal shutdown, including `SIGTERM`, `SIGINT`, or tmux session shutdown,
-terminates owned child process groups and records their statuses. `SIGKILL`
-cannot run cleanup. After a daemon crash, the next startup checks recorded
-owner PID and process-start metadata and tries to recover stale child groups
-when those processes still exist. This recovery is best effort. tmux does not
-survive a host reboot, so process ownership cannot be guaranteed after reboot,
-container teardown, or uncatchable termination.
+Normal shutdown, including `SIGTERM`, `SIGINT`, or `SIGHUP`, terminates owned
+child process groups and records their statuses. `SIGKILL` cannot run cleanup.
+After a daemon crash, the next startup checks recorded owner PID and
+process-start metadata and tries to recover stale child groups when those
+processes still exist. This recovery is best effort. The daemon does not
+restart automatically after a host reboot, container teardown, or uncatchable
+termination; a later MCP request starts a new daemon and attempts recovery.
+
+When upgrading from a previous daemon version, a healthy daemon already
+serving the session socket is reused so its active child work keeps its owner.
+It exits after that work ends and the idle grace expires; a later request
+starts a daemon with the current launcher.
 
 ## Migrating an existing registration
 
@@ -341,17 +343,6 @@ upstream commit
 
 ## Troubleshooting and limits
 
-### tmux is missing or too old
-
-Check the executable visible to the MCP process and its version:
-
-```bash
-tmux -V
-```
-
-The service needs tmux 2.6 or newer. Install or expose a supported version in
-the environment inherited by FreeHand.
-
 ### `FREEHAND_SESSION` is empty
 
 Register the server with:
@@ -377,23 +368,11 @@ example in [the `spawn_agent` section](#spawn_agent).
 
 ### The daemon or socket is unavailable
 
-Check that the dedicated tmux namespace has the expected session:
-
-```bash
-tmux -L freehand-subagents-supervisor list-sessions
-```
-
-If the session is listed, use its exact name from that output to inspect the
-daemon pane:
-
-```bash
-tmux -L freehand-subagents-supervisor capture-pane -pt 'fhsa-<session-hash>'
-```
-
-If a tmux session exists but its IPC health check fails, the service refuses
-to start a duplicate daemon. Inspect the reported error and the dedicated
-session's pane output; do not remove a socket by hand. Keep active child work
-in mind before stopping a supervisor session, since graceful shutdown stops
+Inspect the daemon log in the service directory below
+`$FREEHAND_HOME/subagents/svc/`. If the socket exists but fails its health
+check, startup refuses to create a duplicate daemon. Read the reported error
+and log before taking action; do not remove a socket by hand. Keep active
+child work in mind before stopping a daemon, since graceful shutdown stops
 its children.
 
 If the error says the Unix socket path is too long, choose a shorter

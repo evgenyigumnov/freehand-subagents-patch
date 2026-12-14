@@ -12,7 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from test_server_protocol import SRC, _eventually, _install_isolated_tmux, _pid_is_running, start_server
+from test_server_protocol import (
+    SRC,
+    _cleanup_supervisor_daemons,
+    _eventually,
+    _pid_is_running,
+    start_server,
+)
+from freehand_subagent_patch.server.ipc import health_check
 from freehand_subagent_patch.server.supervisor import AgentSupervisor, SupervisorError
 
 
@@ -134,11 +141,10 @@ def settings_runtime(tmp_path):
     env["PATH"] = str(fake.parent) + os.pathsep + env.get("PATH", "")
     env["FREEHAND_HOME"] = str(home)
     env["FREEHAND_SESSION"] = str(root)
-    cleanup_tmux = _install_isolated_tmux(tmp_path, env)
     try:
         yield home, root, workdir, env
     finally:
-        cleanup_tmux()
+        _cleanup_supervisor_daemons(home)
         shutil.rmtree(home, ignore_errors=True)
 
 
@@ -493,14 +499,12 @@ def test_root_server_shutdown_kills_nested_process_groups(settings_runtime):
         state = json.loads(state_path.read_text())
         pids = [record["pgid"] for record in state["agents"].values()]
         root_client.close()
-        service_key = hashlib.sha256(os.fsencode(str(root.resolve()))).hexdigest()[:24]
-        tmux_wrapper = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
-        killed = subprocess.run(
-            [str(tmux_wrapper), "-f", "/dev/null", "-L", "freehand-subagents-supervisor",
-             "kill-session", "-t", "fhsa-" + service_key],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False,
+        service_sockets = list((home / "subagents" / "svc").glob("*/s"))
+        root_socket = next(
+            path for path in service_sockets
+            if health_check(path, timeout_s=2)["session_path"] == str(root.resolve())
         )
-        assert killed.returncode == 0, killed.stderr
+        os.kill(health_check(root_socket, timeout_s=2)["pid"], signal.SIGTERM)
         assert _eventually(lambda: all(not _pid_is_running(pid) for pid in pids))
         assert _eventually(
             lambda: all(record.get("status") == "stopped" for record in

@@ -7,7 +7,6 @@ manages child processes and their lifecycle.
 ## Requirements
 
 - Python 3.9 or newer
-- tmux 2.6 or newer
 - FreeHand installed and available as `freehand`
 - `uv` to use the install command below
 

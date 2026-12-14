@@ -2,8 +2,8 @@
 
 ## Purpose
 
-The project provides a standalone MCP server and a tmux-hosted supervisor for
-child FreeHand sessions. It does not modify the FreeHand installation.
+The project provides a standalone MCP server and a detached supervisor daemon
+for child FreeHand sessions. It does not modify the FreeHand installation.
 FreeHand connects to the server through its existing `freehand mcp` client
 commands; MCP calls run through FreeHand's normal Bash path and do not add
 native tools to the model loop.
@@ -20,7 +20,7 @@ flowchart LR
     B --> A[stdio MCP adapter]
     A --> V[Validate tool call]
     V --> I[Private Unix socket]
-    I --> D[Supervisor daemon in dedicated tmux server]
+    I --> D[Detached supervisor daemon]
     D --> S[AgentSupervisor]
     S --> C[Child FreeHand session]
 ```
@@ -48,26 +48,24 @@ independently while it owns child work.
 ## Components and ownership
 
 - `server/protocol.py` implements the stdio MCP endpoint and tool schemas.
-- `server/tmux_service.py` resolves a session-specific service, validates
-  tmux, and starts or reuses its daemon.
+- `server/supervisor_service.py` resolves a session-specific service and starts
+  or reuses its daemon.
 - `server/ipc.py` implements the private Unix socket protocol.
 - `server/supervisor_daemon.py` runs the service loop and idle shutdown.
 - `server/supervisor.py` owns child processes, session records, tree limits,
   follow-up queues, and cleanup.
 - `server/agentfiles.py` resolves named agent definitions.
 
-Each canonical `FREEHAND_SESSION` gets a detached tmux session in the
-dedicated tmux server named `freehand-subagents-supervisor`. The service
-never connects to the user's default tmux server. Root and nested FreeHand
-sessions have separate daemons, while their children share a tree ledger and
-stable `tree_owner_id` so limits and shutdown can cover the whole tree.
+Each canonical `FREEHAND_SESSION` gets a daemon launched in a new OS process
+session. The daemon is independent of the stdio adapter and does not require an
+external process manager. Root and nested FreeHand sessions have separate
+daemons, while their children share a tree ledger and stable `tree_owner_id`
+so limits and shutdown can cover the whole tree.
 
-The adapter passes daemon environment through a temporary mode-`0600`
-bootstrap file in a mode-`0700` service directory and removes it after the
-daemon loads it. tmux commands receive a filtered environment: provider
-credentials, arbitrary caller variables, and `TMUX` are not passed in tmux
-command arguments or stored in the tmux server environment. The Unix socket
-is mode `0600`; service state is stored below `$FREEHAND_HOME`.
+The daemon receives the adapter's environment directly; secret values do not
+appear in its command arguments. Its diagnostic log and Unix socket are mode
+`0600`, in a mode-`0700` service directory. Service state is stored below
+`$FREEHAND_HOME`.
 
 ## Sessions, workdirs, and context
 
@@ -107,22 +105,21 @@ status and `wait_timed_out: true` for a later bounded check.
 
 ## Process lifecycle and recovery
 
-The MCP server requires tmux 2.6 or newer. The first tool call starts a
-detached supervisor daemon for the selected session. The root daemon stays
-alive while active work in its tree needs supervision; a nested daemon stays
-alive while it owns active work. When no owned work remains, a daemon waits
-for the idle grace period, which defaults to 60 seconds and can be set with
-`FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S`.
+The first tool call starts a detached supervisor daemon for the selected
+session. The root daemon stays alive while active work in its tree needs
+supervision; a nested daemon stays alive while it owns active work. When no
+owned work remains, a daemon waits for the idle grace period, which defaults
+to 60 seconds and can be set with `FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S`.
 
-Normal shutdown, including `SIGTERM`, `SIGINT`, `SIGHUP`, or tmux session
-shutdown, terminates owned child process groups, records terminal statuses,
-closes IPC, and removes the socket. Cleanup sends `SIGTERM` first and uses
-`SIGKILL` for groups that do not stop within the grace period. A daemon
-`SIGKILL` or host crash can bypass this cleanup. At the next service startup,
-the supervisor checks recorded owner PID and process-start metadata and tries
-to recover child groups whose owner is no longer alive. Recovery is best
-effort: tmux does not survive a host reboot, and process ownership cannot be
-guaranteed after reboot, container teardown, or uncatchable termination.
+Normal shutdown, including `SIGTERM`, `SIGINT`, or `SIGHUP`, terminates owned
+child process groups, records terminal statuses, closes IPC, and removes the
+socket. Cleanup sends `SIGTERM` first and uses `SIGKILL` for groups that do
+not stop within the grace period. A daemon `SIGKILL` or host crash can bypass
+this cleanup. At the next service startup, the supervisor checks recorded
+owner PID and process-start metadata and tries to recover child groups whose
+owner is no longer alive. Recovery is best effort; the daemon does not restart
+automatically after a host reboot, container teardown, or uncatchable
+termination.
 
 When upgrading from a version that ran the supervisor inside the stdio MCP
 process, drain or stop agents owned by that old process and let its
