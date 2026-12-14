@@ -16,9 +16,13 @@ SERVER_INFO = {"name": "freehand-subagents", "version": "0.1.0"}
 TOOLS = [
     {
         "name": "spawn_agent",
-        "description": ("Start a child FreeHand session for a task. When calling from Bash, pass the JSON on stdin "
-                        "with `freehand mcp call subagents spawn_agent -` and a quoted here-document with a unique "
-                        "delimiter so quotes, shell punctuation, and newlines in task text are preserved."),
+        "description": ("Start a child FreeHand session for a task. Arguments must be a JSON object; raw task text "
+                        "by itself is invalid. For a multiline task from Bash, convert the here-document text to JSON "
+                        "and pipe it to `freehand mcp call subagents spawn_agent -`, for example: "
+                        "`python3 -c 'import json,sys; print(json.dumps({\"task\":sys.stdin.read()}, "
+                        "ensure_ascii=False))' <<'TASK' | freehand mcp call subagents spawn_agent -`, followed by "
+                        "the task text and `TASK`. The `-` argument reads a JSON object from stdin; it does not "
+                        "convert plain text into JSON."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -52,8 +56,9 @@ TOOLS = [
     },
     {
         "name": "wait_agent",
-        "description": ("Wait up to 10 seconds by default (30 seconds maximum) for a child task or queued follow-up. "
-                        "If it is still running, return its current status so another MCP call can be made."),
+        "description": ("Wait once for up to 10 seconds by default (30 seconds maximum) for a child task or queued "
+                        "follow-up. If it is still running, return the current status to the orchestrator and stop. "
+                        "Do not poll in a Bash loop; another status check can be requested later."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -78,7 +83,9 @@ TOOLS = [
     {
         "name": "list_agents",
         "description": ("List child FreeHand sessions owned by the current root session. For a terminal status check, "
-                        "run `freehand mcp call subagents list_agents` as a standalone command; it takes no arguments."),
+                        "run `freehand mcp call subagents list_agents` as a standalone command; it takes no arguments. "
+                        "Do not wrap repeated checks in a long Bash polling loop; use one bounded `wait_agent` call "
+                        "when you need to wait."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]

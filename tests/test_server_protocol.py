@@ -172,7 +172,7 @@ def test_initialize_and_tools_list_expose_only_mcp_operations(runtime):
         client.close()
 
 
-def test_spawn_tool_recommends_stdin_json_for_shell_calls(runtime):
+def test_spawn_tool_explains_json_object_for_multiline_shell_calls(runtime):
     client = start_server(runtime)
     try:
         tools = client.request("tools/list")["result"]["tools"]
@@ -180,6 +180,10 @@ def test_spawn_tool_recommends_stdin_json_for_shell_calls(runtime):
         description = spawn["description"].lower()
         assert "freehand mcp call subagents spawn_agent -" in description
         assert "stdin" in description
+        assert "json object" in description
+        assert "raw task text by itself is invalid" in description
+        assert "python3 -c" in description
+        assert "json.dumps" in description
     finally:
         client.close()
 
@@ -209,6 +213,20 @@ def test_list_agents_tool_recommends_a_standalone_status_call(runtime):
         assert "freehand mcp call subagents list_agents" in description
         assert "no arguments" in description
         assert "standalone" in description
+        assert "polling loop" in description
+    finally:
+        client.close()
+
+
+def test_wait_agent_tool_recommends_one_bounded_wait(runtime):
+    client = start_server(runtime)
+    try:
+        tools = client.request("tools/list")["result"]["tools"]
+        wait_agent = next(tool for tool in tools if tool["name"] == "wait_agent")
+        description = wait_agent["description"].lower()
+        assert "once" in description
+        assert "do not poll in a bash loop" in description
+        assert "return the current status" in description
     finally:
         client.close()
 

@@ -58,14 +58,16 @@ freehand mcp tools subagents
 
 The collaboration API is exposed through MCP. From FreeHand, MCP calls use its
 existing Bash path and `freehand mcp call`; no native subagent tools are added
-to the agent loop. For calls with freeform text, pass the JSON on stdin instead
-of embedding it in a shell-quoted argument. FreeHand reads stdin when the
-arguments argument is `-`:
+to the agent loop. The `freehand mcp call` arguments value must be a JSON object;
+raw task text by itself is invalid. FreeHand reads that JSON from stdin when the
+arguments argument is `-`. For multiline task text, let Python encode the JSON
+object so quotes, punctuation, and newlines are preserved:
 
 ```bash
-freehand mcp call subagents spawn_agent - <<'FREEHAND_ARGS_7D4A91'
-{"task":"Review the error handling in src/ and report concrete issues."}
-FREEHAND_ARGS_7D4A91
+python3 -c 'import json,sys; print(json.dumps({"task":sys.stdin.read()}, ensure_ascii=False))' \
+  <<'FREEHAND_TASK_7D4A91' | freehand mcp call subagents spawn_agent -
+Review the error handling in src/ and report concrete issues.
+FREEHAND_TASK_7D4A91
 
 freehand mcp call subagents list_agents
 freehand mcp call subagents wait_agent - <<'FREEHAND_ARGS_7D4A91'
@@ -74,10 +76,12 @@ FREEHAND_ARGS_7D4A91
 ```
 
 `wait_agent` waits 10 seconds by default and caps a request at 30 seconds. If
-the returned status is still `running`, it includes `wait_timed_out: true`;
-call `wait_agent` again to poll. This keeps a long-running child from holding
-FreeHand's persistent MCP proxy while another status or follow-up call is
-needed.
+the returned status is still `running`, it includes `wait_timed_out: true`.
+Return that status to the orchestrator instead of running repeated
+`list_agents` or `wait_agent` calls in a long Bash polling loop. A later MCP
+request can check again when needed. This keeps a long-running child from
+holding FreeHand's persistent MCP proxy while another status or follow-up call
+is needed.
 
 To apply a named agent definition, include its name in the spawn arguments:
 
@@ -102,8 +106,9 @@ a warning; the child uses settings from its FreeHand session configuration.
 The server owns each child process group. Stopping or restarting the MCP
 server stops its child agents and records them as stopped. FreeHand's
 persistent MCP proxy has a five-minute idle timeout; idle shutdown also stops
-the server's children. Keep work that must continue active under observation
-with periodic MCP calls such as `wait_agent`.
+the server's children. Keep work that must outlast the idle timeout under
+observation with occasional standalone `list_agents` calls. Return control
+between checks instead of running a long Bash polling loop.
 
 To remove the registration later:
 
