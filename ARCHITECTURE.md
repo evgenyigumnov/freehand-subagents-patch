@@ -27,7 +27,7 @@ The patcher currently supports only Ubuntu with the official FreeHand `uv tool` 
   ```
 
   FreeHand expands `FREEHAND_SESSION` from the process that makes each MCP request. Its persistent MCP proxy therefore scopes the server instance to the active root session.
-- The server owns every child process group it starts. On normal shutdown, idle shutdown, or restart, it stops those processes and records their statuses. Cleanup after an uncatchable process kill is not guaranteed.
+- The server owns every child process group it starts. While any child is active, it sends a lightweight keepalive through the configured persistent MCP proxy every 60 seconds so the proxy's five-minute idle timeout does not stop the work. Explicit shutdown or termination still leads to child cleanup and recorded statuses. If keepalives fail long enough for the proxy to shut down, the normal cleanup applies. Cleanup after an uncatchable process kill is not guaranteed.
 - The `/subagents` inspection patch changes only `src/freehand/ui.py`. The separate async shell-steering patch changes the agent runtime and TUI; it does not add native model tools or change the MCP server's ownership of subagents.
 - Patching remains opt-in. The existing `patch-tui` operation continues to mean `/subagents` inspection; the async shell-steering patch has its own selection and state.
 - Agent-issued Bash calls remain synchronous unless a user message arrives while one is running. Then that call continues in the background, the root agent receives the message, and subsequent Bash calls are synchronous unless they are steered the same way.
@@ -44,7 +44,7 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 
 | Existing source | Verified behavior | Architectural consequence |
 | --- | --- | --- |
-| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and proxy calls through a background daemon. The persistent proxy serializes requests and its client timeout defaults to 120 seconds. | Register with `--persistent`; keep blocking tool calls bounded so later status or follow-up calls do not queue behind them, and treat stdio closure as server shutdown. |
+| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and proxy calls through a background daemon. The persistent proxy serializes requests, its client timeout defaults to 120 seconds, and it shuts down after five minutes without a request. | Register with `--persistent`; keep blocking tool calls bounded, send periodic keepalive requests while children run, and treat stdio closure as server shutdown. |
 | `src/freehand/cli.py`, `cmd_mcp` | `freehand mcp add NAME -- COMMAND ...` stores a server command; `--persistent` enables the background proxy; `--env NAME=VALUE` accepts `${VAR}` substitutions. `freehand mcp tools` and `freehand mcp call` reach tools from Bash. | The model uses MCP through the existing Bash path. No FreeHand model-tool registration is needed. |
 | `src/freehand/runtime/shellenv.py` and `runtime/agent.py`, `tool_bash` | Bash subprocesses receive `FREEHAND_SESSION` and `FREEHAND_HOME`. | The MCP server command can select and isolate the current FreeHand root session. |
 | `src/freehand/session.py`, `sessions_dir`, `create` | Sessions and transcripts are stored separately under the FreeHand home. A session config contains its workdir and resolved provider/model settings. | The external server can launch independent sessions and default their workdir/model from the selected root session. |
@@ -103,7 +103,7 @@ Each child session records its parent, tree root, depth, and concurrency budget.
 
 Follow-up messages are queued by the server and delivered by launching `freehand -p --resume <child-session-id>` after the active child turn finishes. FreeHand serializes the follow-up in its normal provider/session format. The server does not directly edit transcripts.
 
-The FreeHand MCP proxy starts the stdio process on demand and may stop it after its idle timeout. The server must treat EOF and termination signals as shutdown: stop all child process groups, update persisted statuses, and exit. On a later MCP request FreeHand may start a fresh server process; no child from the previous process should remain active.
+The FreeHand MCP proxy starts the stdio process on demand and may stop it after five minutes without a request. While this supervisor owns active work, a keepalive thread sends `freehand mcp call <server-name> list_agents` every 60 seconds through the same persistent proxy. It stops sending keepalives after the owned work completes. EOF and termination signals still mean server shutdown: stop all child process groups, update persisted statuses, and exit. A failed keepalive is reported to stderr; if the proxy later shuts down, normal child cleanup applies.
 
 ### Subagent TUI inspection patch
 
@@ -169,7 +169,7 @@ The async shell-steering patch gives the interactive root `Agent` ownership of a
 ## Tradeoffs and limits
 
 - The separate server survives independently from a FreeHand terminal turn, but its process lifetime owns its subagents. A server shutdown stops all children.
-- FreeHand's persistent MCP proxy has an idle timeout. An idle shutdown also stops children; active work should use MCP wait/status calls as needed.
+- FreeHand's persistent MCP proxy has a five-minute idle timeout. The supervisor keeps it active while agents are running, then allows it to idle out after work completes. Explicit server shutdown still stops children.
 - A child shares the selected workdir by default. Concurrent writers can conflict; the caller should assign separate files or serialize edits.
 - Background Bash can overlap with later agent work in the same workdir. The async patch preserves process/output ownership but does not introduce workdir-wide file locking, so callers should assign separate files or serialize edits.
 - Both FreeHand patches are version-specific. The async shell-steering patch changes runtime behavior and therefore needs pinned source checksums, transactional rollback, and focused lifecycle tests in addition to the UI patch checks.

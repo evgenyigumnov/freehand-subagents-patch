@@ -16,7 +16,9 @@ SERVER_INFO = {"name": "freehand-subagents", "version": "0.1.0"}
 TOOLS = [
     {
         "name": "spawn_agent",
-        "description": ("Start a child FreeHand session for a task. Arguments must be a JSON object; raw task text "
+        "description": ("Start a child FreeHand session for a task. While agents are active, the server sends "
+                        "a lightweight list_agents keepalive every 60 seconds so FreeHand's persistent MCP proxy "
+                        "does not stop their work after its idle timeout. Arguments must be a JSON object; raw task text "
                         "by itself is invalid. For a multiline task from Bash, convert the here-document text to JSON "
                         "and pipe it to `freehand mcp call subagents spawn_agent -`, for example: "
                         "`python3 -c 'import json,sys; print(json.dumps({\"task\":sys.stdin.read()}, "

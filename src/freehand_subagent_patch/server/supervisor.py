@@ -12,6 +12,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,9 @@ MAX_RESULT_CHARS = 8192
 MAX_TASK_CHARS = 512
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 MAX_WAIT_TIMEOUT_S = 30.0
+DEFAULT_KEEPALIVE_INTERVAL_S = 60.0
+MAX_KEEPALIVE_INTERVAL_S = 240.0
+KEEPALIVE_CALL_TIMEOUT_S = 15.0
 REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
 REASONING_EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MISSING = object()
@@ -195,12 +199,17 @@ class AgentSupervisor:
         self.state_path = self.home / "subagents" / self.tree_key / "state.json"
         self.state_lock_path = self.state_path.with_suffix(".lock")
         self.shutdown_grace_s = shutdown_grace_s
+        self.keepalive_interval_s = self._keepalive_interval(self.environ.get(
+            "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S"))
+        self.mcp_server_name = self.environ.get("FREEHAND_SUBAGENT_MCP_NAME", "subagents").strip() or "subagents"
         self.condition = threading.Condition(threading.RLock())
         self.records: dict[str, dict[str, Any]] = {}
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.threads: dict[str, threading.Thread] = {}
         self.ready_events: dict[str, threading.Event] = {}
         self.stop_events: dict[str, threading.Event] = {}
+        self.keepalive_stop = threading.Event()
+        self.keepalive_thread: threading.Thread | None = None
         self.shutting_down = False
         self.current_config = self._session_config(self.current_session)
         self.root_config = self._session_config(self.root_session)
@@ -210,6 +219,22 @@ class AgentSupervisor:
         self.max_concurrent = limits["max_concurrent"]
         self._baseline: dict[str, dict[str, Any]] = {}
         self._load_state()
+
+    @staticmethod
+    def _keepalive_interval(raw_interval: str | None) -> float:
+        if raw_interval is None:
+            return DEFAULT_KEEPALIVE_INTERVAL_S
+        try:
+            interval = float(raw_interval)
+        except (TypeError, ValueError):
+            raise SupervisorError(
+                "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S must be a positive number below 240 seconds."
+            ) from None
+        if not math.isfinite(interval) or interval <= 0 or interval >= MAX_KEEPALIVE_INTERVAL_S:
+            raise SupervisorError(
+                "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S must be a positive number below 240 seconds."
+            )
+        return interval
 
     @staticmethod
     def _session_config(session_path: Path) -> dict[str, Any]:
@@ -522,10 +547,46 @@ class AgentSupervisor:
         return "\n\n".join(sections)
 
     def _start_worker_locked(self, agent_id: str, task: str, resume_id: str | None) -> None:
+        self._start_keepalive_locked()
         thread = threading.Thread(target=self._worker, args=(agent_id, task, resume_id), daemon=True,
                                   name="freehand-subagent-" + agent_id)
         self.threads[agent_id] = thread
         thread.start()
+
+    def _owns_active_agents_locked(self) -> bool:
+        return any(
+            record.get("worker_active") and record.get("tree_owner_id") == self.tree_owner_id and
+            (self.depth == 0 or record.get("owner_session") == str(self.current_session))
+            for record in self.records.values()
+        )
+
+    def _start_keepalive_locked(self) -> None:
+        if self.keepalive_thread is not None and self.keepalive_thread.is_alive():
+            return
+        self.keepalive_stop.clear()
+        self.keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True,
+                                                name="freehand-subagents-mcp-keepalive")
+        self.keepalive_thread.start()
+
+    def _keepalive_loop(self) -> None:
+        while not self.keepalive_stop.wait(self.keepalive_interval_s):
+            with self.condition:
+                self._refresh_state_locked()
+                if self.shutting_down or not self._owns_active_agents_locked():
+                    return
+            try:
+                completed = subprocess.run(
+                    [self._executable(), "mcp", "call", "--timeout", str(KEEPALIVE_CALL_TIMEOUT_S),
+                     self.mcp_server_name, "list_agents"],
+                    cwd=self.workdir, env=self.environ, check=False, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=KEEPALIVE_CALL_TIMEOUT_S + 1.0,
+                )
+                if completed.returncode != 0:
+                    print("freehand-subagents-mcp: persistent MCP keepalive failed with exit status " +
+                          str(completed.returncode) + ".", file=sys.stderr, flush=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print("freehand-subagents-mcp: persistent MCP keepalive failed (" +
+                      exc.__class__.__name__ + ").", file=sys.stderr, flush=True)
 
     def _emit_session(self, agent_id: str, event: dict[str, Any]) -> None:
         session_id = event.get("id")
@@ -988,13 +1049,11 @@ class AgentSupervisor:
             if self.shutting_down:
                 return
             self.shutting_down = True
+            self.keepalive_stop.set()
             self._refresh_state_locked()
-            active = [
-                agent_id for agent_id, record in self.records.items()
-                if record.get("worker_active") and
-                record.get("tree_owner_id") == self.tree_owner_id and
-                (self.depth == 0 or record.get("owner_session") == str(self.current_session))
-            ]
+            active = [agent_id for agent_id, record in self.records.items()
+                      if record.get("worker_active") and record.get("tree_owner_id") == self.tree_owner_id and
+                      (self.depth == 0 or record.get("owner_session") == str(self.current_session))]
             pgids: list[int] = []
             for agent_id in active:
                 stop_event = self.stop_events.get(agent_id)

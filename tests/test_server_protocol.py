@@ -33,6 +33,12 @@ home = Path(os.environ["FREEHAND_HOME"])
 sessions = home / "sessions"
 sessions.mkdir(parents=True, exist_ok=True)
 log = home / "fake-freehand.jsonl"
+
+if args[:2] == ["mcp", "call"]:
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "mcp_keepalive", "args": args}) + "\n")
+    raise SystemExit(0)
+
 resume = None
 task = ""
 for i, arg in enumerate(args):
@@ -178,6 +184,7 @@ def test_spawn_tool_explains_json_object_for_multiline_shell_calls(runtime):
         tools = client.request("tools/list")["result"]["tools"]
         spawn = next(tool for tool in tools if tool["name"] == "spawn_agent")
         description = spawn["description"].lower()
+        assert "list_agents keepalive every 60 seconds" in description
         assert "freehand mcp call subagents spawn_agent -" in description
         assert "stdin" in description
         assert "json object" in description
@@ -353,6 +360,36 @@ def test_sessions_are_isolated_and_shutdown_reaps_process_group(runtime):
     finally:
         isolated.close()
     assert json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped"
+
+
+def test_active_agent_keeps_persistent_mcp_proxy_alive(runtime):
+    home, root, env = runtime
+    env = env.copy()
+    env["FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S"] = "0.05"
+    client = start_server((home, root, env))
+    spawned = None
+    try:
+        spawned = client.call("spawn_agent", {"task": "HOLD until explicitly stopped"})
+        pid_file = home / (spawned["session_id"] + ".grandchild.pid")
+        assert _eventually(pid_file.exists)
+
+        def keepalive_was_sent():
+            if not (home / "fake-freehand.jsonl").exists():
+                return False
+            rows = [json.loads(line) for line in (home / "fake-freehand.jsonl").read_text().splitlines()]
+            return any(row.get("kind") == "mcp_keepalive" for row in rows)
+
+        assert _eventually(keepalive_was_sent), "active child did not keep its persistent MCP proxy alive"
+        assert _pid_is_running(int(pid_file.read_text()))
+        stopped = client.call("stop_agent", {"agent_id": spawned["agent_id"]})
+        assert stopped["status"] == "stopped"
+    finally:
+        if spawned is not None and client.process.poll() is None:
+            try:
+                client.call("stop_agent", {"agent_id": spawned["agent_id"]})
+            except (BrokenPipeError, OSError):
+                pass
+        client.close()
 
 
 def test_second_server_does_not_stop_agent_owned_by_first_server(runtime):

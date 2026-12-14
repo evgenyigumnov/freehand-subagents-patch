@@ -44,6 +44,7 @@ Register the server with the current FreeHand installation:
 ```bash
 freehand mcp add subagents --persistent \
   --env 'FREEHAND_SESSION=${FREEHAND_SESSION}' \
+  --env 'FREEHAND_SUBAGENT_MCP_NAME=subagents' \
   -- freehand-subagents-mcp
 ```
 
@@ -79,9 +80,7 @@ FREEHAND_ARGS_7D4A91
 the returned status is still `running`, it includes `wait_timed_out: true`.
 Return that status to the orchestrator instead of running repeated
 `list_agents` or `wait_agent` calls in a long Bash polling loop. A later MCP
-request can check again when needed. This keeps a long-running child from
-holding FreeHand's persistent MCP proxy while another status or follow-up call
-is needed.
+request can check again when needed.
 
 To apply a named agent definition, include its name in the spawn arguments:
 
@@ -103,12 +102,15 @@ reasoning effort to the nearest level FreeHand reports for the model. If the
 service metadata has no levels, it omits the `--effort` CLI override and returns
 a warning; the child uses settings from its FreeHand session configuration.
 
-The server owns each child process group. Stopping or restarting the MCP
-server stops its child agents and records them as stopped. FreeHand's
-persistent MCP proxy has a five-minute idle timeout; idle shutdown also stops
-the server's children. Keep work that must outlast the idle timeout under
-observation with occasional standalone `list_agents` calls. Return control
-between checks instead of running a long Bash polling loop.
+The server owns each child process group. While any owned agent is active, it
+sends a lightweight `list_agents` keepalive every 60 seconds to the configured
+persistent MCP proxy. This prevents FreeHand's five-minute idle timeout from
+stopping long-running agents. The keepalive stops when the owned agents finish;
+an explicit server shutdown or termination still stops its child process
+groups. The default MCP registration name is `subagents`; set
+`FREEHAND_SUBAGENT_MCP_NAME` in the server registration if you use another
+name. The optional `FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S` setting can lower
+the interval, but must be less than 240 seconds.
 
 To remove the registration later:
 
@@ -116,10 +118,10 @@ To remove the registration later:
 freehand mcp remove subagents
 ```
 
-Removing the registration prevents later requests from using this server. An
-already-running persistent daemon may remain until its five-minute idle
-timeout; when its stdio server shuts down, it stops the child processes it
-owns.
+Removing the registration prevents later requests and keepalive calls from
+using this server. Stop active agents before removing the registration if they
+should not continue in the background; otherwise they can be stopped when the
+proxy reaches its idle timeout.
 
 ## Agent definitions and defaults
 
