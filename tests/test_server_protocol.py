@@ -184,6 +184,35 @@ def test_spawn_tool_recommends_stdin_json_for_shell_calls(runtime):
         client.close()
 
 
+def test_spawn_creates_a_missing_workdir_before_launch(runtime):
+    home, _, _ = runtime
+    workdir = home.parent / "new-project" / "server"
+    assert not workdir.exists()
+    client = start_server(runtime)
+    try:
+        spawned = client.call("spawn_agent", {"task": "inspect the new project directory", "workdir": str(workdir)})
+        assert isinstance(spawned, dict), spawned
+        assert workdir.is_dir()
+        assert spawned["workdir"] == str(workdir.resolve())
+        result = client.call("wait_agent", {"agent_id": spawned["agent_id"], "timeout_s": 5})
+        assert result["status"] == "completed"
+    finally:
+        client.close()
+
+
+def test_list_agents_tool_recommends_a_standalone_status_call(runtime):
+    client = start_server(runtime)
+    try:
+        tools = client.request("tools/list")["result"]["tools"]
+        list_agents = next(tool for tool in tools if tool["name"] == "list_agents")
+        description = list_agents["description"].lower()
+        assert "freehand mcp call subagents list_agents" in description
+        assert "no arguments" in description
+        assert "standalone" in description
+    finally:
+        client.close()
+
+
 def test_invalid_tool_arguments_are_reported_as_tool_errors(runtime):
     client = start_server(runtime)
     try:

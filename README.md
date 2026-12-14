@@ -90,10 +90,11 @@ FREEHAND_ARGS_7D4A91
 The server provides `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`,
 and `list_agents`. `spawn_agent` accepts a required `task`, plus optional
 `agent`, `workdir`, `model`, `reasoning_effort`, `max_concurrent`, and
-`fork_context` fields. A child receives the task and project instructions in a
-separate FreeHand session. Set `fork_context` to `true` to copy the selected
-FreeHand parent session transcript as context. The server cannot read an
-unrelated MCP host conversation.
+`fork_context` fields. `workdir` must be absolute; the server creates it and
+its parent directories when needed. A child receives the task and project
+instructions in a separate FreeHand session. Set `fork_context` to `true` to
+copy the selected FreeHand parent session transcript as context. The server
+cannot read an unrelated MCP host conversation.
 
 The server owns each child process group. Stopping or restarting the MCP
 server stops its child agents and records them as stopped. FreeHand's

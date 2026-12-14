@@ -94,6 +94,8 @@ For the supported FreeHand `0.1.5` release, the catalog pins upstream commit `50
 
 The server receives the current FreeHand session through `FREEHAND_SESSION`. It reads that session's config and workdir. Child sessions keep separate transcripts; inherited provider/model settings are passed to the FreeHand CLI before it creates the child. Agent-role instructions are added to the assigned task. A requested full-context fork uses FreeHand's existing `session.fork()` to copy only the selected FreeHand session transcript; the server cannot access a separate MCP host conversation.
 
+The parent workdir is the default for a child. An explicit absolute `workdir` is created, including missing parent directories, before the child starts.
+
 `wait_agent` uses a 10-second default wait and caps each request at 30 seconds. When the child is still active, the response carries its current status and `wait_timed_out: true`; callers can poll again. This bound leaves the FreeHand persistent MCP proxy free to handle a later status or follow-up request instead of timing out behind an unbounded wait.
 
 Each child session records its parent, tree root, depth, and concurrency budget. Nested MCP server instances resolve that lineage and share a file-locked ledger keyed by the tree root. This lets depth and concurrency limits apply across the tree and lets stopping an agent or shutting down the root server terminate its descendants' process groups.

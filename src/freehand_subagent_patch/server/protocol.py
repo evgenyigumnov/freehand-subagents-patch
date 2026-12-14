@@ -24,7 +24,8 @@ TOOLS = [
             "properties": {
                 "task": {"type": "string", "description": "The task for the child agent."},
                 "agent": {"type": "string", "description": "Optional name of a global or project agent definition."},
-                "workdir": {"type": "string", "description": "Optional absolute working directory."},
+                "workdir": {"type": "string",
+                            "description": "Optional absolute working directory; created if it does not exist."},
                 "model": {"type": "string", "description": "Optional model override."},
                 "reasoning_effort": {"type": "string", "description": "Optional reasoning effort override."},
                 "max_concurrent": {"type": "integer", "minimum": 1,
@@ -76,7 +77,8 @@ TOOLS = [
     },
     {
         "name": "list_agents",
-        "description": "List child FreeHand sessions owned by the current root session.",
+        "description": ("List child FreeHand sessions owned by the current root session. For a terminal status check, "
+                        "run `freehand mcp call subagents list_agents` as a standalone command; it takes no arguments."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]

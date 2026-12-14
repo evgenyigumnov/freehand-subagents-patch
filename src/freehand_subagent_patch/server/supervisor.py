@@ -403,8 +403,14 @@ class AgentSupervisor:
             if not isinstance(workdir, str) or not Path(workdir).is_absolute():
                 raise SupervisorError("workdir must be an absolute path.")
             path = Path(workdir).expanduser()
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except FileExistsError:
+                raise SupervisorError("workdir must be a directory.") from None
+            except OSError as exc:
+                raise SupervisorError("workdir could not be created: " + (exc.strerror or str(exc))) from None
             if not path.is_dir():
-                raise SupervisorError("workdir must be an existing directory.")
+                raise SupervisorError("workdir must be a directory.")
             selected_workdir = str(path.resolve())
         definition: AgentDefinition | None = None
         if agent:
