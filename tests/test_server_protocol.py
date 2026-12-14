@@ -1,10 +1,12 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -33,11 +35,6 @@ home = Path(os.environ["FREEHAND_HOME"])
 sessions = home / "sessions"
 sessions.mkdir(parents=True, exist_ok=True)
 log = home / "fake-freehand.jsonl"
-
-if args[:2] == ["mcp", "call"]:
-    with log.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"kind": "mcp_keepalive", "args": args}) + "\n")
-    raise SystemExit(0)
 
 resume = None
 task = ""
@@ -81,13 +78,14 @@ print(json.dumps({"type": "result", "status": "done", "summary": summary,
 
 
 class McpProcess:
-    def __init__(self, process):
+    def __init__(self, process, *, initialize=True):
         self.process = process
         self.next_id = 1
-        response = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                                 "clientInfo": {"name": "test-client", "version": "1"}})
-        assert response["result"]["protocolVersion"] == "2025-06-18"
-        self.notify("notifications/initialized")
+        if initialize:
+            response = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                     "clientInfo": {"name": "test-client", "version": "1"}})
+            assert response["result"]["protocolVersion"] == "2025-06-18"
+            self.notify("notifications/initialized")
 
     def notify(self, method, params=None):
         self.process.stdin.write((json.dumps({"jsonrpc": "2.0", "method": method, "params": params or {}}) + "\n").encode())
@@ -124,7 +122,15 @@ class McpProcess:
 
 @pytest.fixture
 def runtime(tmp_path):
-    home = tmp_path / "freehand-home"
+    value, cleanup = _create_runtime(tmp_path, short_home=True)
+    try:
+        yield value
+    finally:
+        cleanup()
+
+
+def _create_runtime(tmp_path, *, short_home=False):
+    home = (tmp_path.parent / ("fh-" + uuid.uuid4().hex[:8])) if short_home else tmp_path / "freehand-home"
     root = home / "sessions" / "root-session"
     root.mkdir(parents=True)
     (root / "config.json").write_text(json.dumps({"workdir": str(tmp_path), "model": "test-model",
@@ -139,15 +145,80 @@ def runtime(tmp_path):
     env["PATH"] = str(fake.parent) + os.pathsep + env.get("PATH", "")
     env["FREEHAND_HOME"] = str(home)
     env["FREEHAND_SESSION"] = str(root)
-    return home, root, env
+    cleanup_tmux = _install_isolated_tmux(tmp_path, env)
+
+    def cleanup():
+        cleanup_tmux()
+        if short_home:
+            shutil.rmtree(home, ignore_errors=True)
+
+    return (home, root, env), cleanup
 
 
-def start_server(runtime):
-    home, root, env = runtime
+def _install_isolated_tmux(tmp_path, env):
+    """Make tmux calls in this test fail closed unless they use an isolated -L server."""
+    tmux_binary = shutil.which("tmux")
+    if not tmux_binary:
+        pytest.skip("tmux is required for supervisor lifecycle scenarios")
+    # Keep the UNIX socket below Linux's sockaddr_un limit even when pytest gives
+    # this test a deeply nested temporary directory.
+    socket_dir = tmp_path.parent / ("tm-" + uuid.uuid4().hex[:8])
+    socket_dir.mkdir(mode=0o700)
+    socket_dir.chmod(0o700)
+    command_log = tmp_path / "tmux-commands.jsonl"
+    wrapper = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"real = {tmux_binary!r}\n"
+        f"log_path = {str(command_log)!r}\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['-V']:\n"
+        "    os.execv(real, [real, *args])\n"
+        "try:\n"
+        "    index = args.index('-L')\n"
+        "    name = args[index + 1]\n"
+        "except (ValueError, IndexError):\n"
+        "    raise SystemExit(97)\n"
+        "if name in {'default', 'my'}:\n"
+        "    raise SystemExit(98)\n"
+        "with open(log_path, 'a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps({'args': args, 'tmux_env_present': 'TMUX' in os.environ}) + '\\n')\n"
+        "os.execv(real, [real, *args])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    env["TMUX_TMPDIR"] = str(socket_dir)
+    env["FREEHAND_TEST_TMUX_LOG"] = str(command_log)
+    env.setdefault("FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S", "0.2")
+
+    def cleanup():
+        cleanup_env = env.copy()
+        cleanup_env.pop("TMUX", None)
+        names = set()
+        if command_log.exists():
+            for line in command_log.read_text(encoding="utf-8").splitlines():
+                try:
+                    args = json.loads(line)["args"]
+                    names.add(args[args.index("-L") + 1])
+                except (ValueError, KeyError, IndexError, json.JSONDecodeError):
+                    continue
+        for name in names:
+            # The directory is unique to this test and every cleanup command is namespaced.
+            subprocess.run([tmux_binary, "-L", name, "kill-server"], env=cleanup_env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+    return cleanup
+
+
+def start_server(runtime, *, env=None, initialize=True):
+    home, root, runtime_env = runtime
+    process_env = runtime_env if env is None else env
     process = subprocess.Popen([sys.executable, "-m", "freehand_subagent_patch.server"], cwd=REPO,
-                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               env=process_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, bufsize=0)
-    return McpProcess(process)
+    return McpProcess(process, initialize=initialize)
 
 
 def _eventually(predicate, timeout=3):
@@ -167,6 +238,91 @@ def _pid_is_running(pid):
     return True
 
 
+def _tmux_command_rows(env):
+    path = env.get("FREEHAND_TEST_TMUX_LOG")
+    if not path or not Path(path).exists():
+        return []
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
+
+
+def test_initialize_ping_and_tools_list_need_no_session_or_daemon(runtime):
+    _, _, env = runtime
+    env = env.copy()
+    env.pop("FREEHAND_SESSION", None)
+    client = start_server(runtime, env=env, initialize=False)
+    try:
+        initialized = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                        "clientInfo": {"name": "test-client", "version": "1"}})
+        assert initialized["result"]["protocolVersion"] == "2025-06-18"
+        assert client.request("ping")["result"] == {}
+        tools = client.request("tools/list")["result"]["tools"]
+        assert {tool["name"] for tool in tools} == {
+            "spawn_agent", "send_message", "wait_agent", "stop_agent", "list_agents",
+        }
+        assert _tmux_command_rows(env) == []
+    finally:
+        client.close()
+
+
+def test_tools_call_validates_unknown_name_and_extra_arguments_before_startup(runtime):
+    _, _, env = runtime
+    env = env.copy()
+    env.pop("FREEHAND_SESSION", None)
+    client = start_server(runtime, env=env)
+    try:
+        unknown = client.request("tools/call", {"name": "unknown_tool", "arguments": {}})["result"]
+        extra = client.request("tools/call", {"name": "list_agents", "arguments": {"unexpected": True}})["result"]
+        assert unknown["isError"] is True
+        assert "unknown MCP tool" in unknown["content"][0]["text"]
+        assert extra["isError"] is True
+        assert "unexpected argument" in extra["content"][0]["text"]
+        assert _tmux_command_rows(env) == []
+    finally:
+        client.close()
+
+
+def test_tools_call_returns_useful_error_when_session_service_cannot_start(runtime):
+    _, _, env = runtime
+    env = env.copy()
+    env.pop("FREEHAND_SESSION", None)
+    client = start_server(runtime, env=env)
+    try:
+        result = client.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
+        assert result["isError"] is True
+        assert "FREEHAND_SESSION is required" in result["content"][0]["text"]
+        assert _tmux_command_rows(env) == []
+    finally:
+        client.close()
+
+
+def test_tools_call_returns_useful_error_when_tmux_is_missing_or_unsupported(runtime, tmp_path):
+    _, _, env = runtime
+    missing_env = env.copy()
+    missing_path = tmp_path / "without-tmux"
+    missing_path.mkdir()
+    missing_env["PATH"] = str(missing_path)
+    missing = start_server(runtime, env=missing_env)
+    try:
+        result = missing.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
+        assert result["isError"] is True
+        assert "tmux is required" in result["content"][0]["text"]
+    finally:
+        missing.close()
+
+    _, _, supported_env = runtime
+    supported_env = supported_env.copy()
+    wrapper = Path(supported_env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
+    wrapper.write_text("#!/bin/sh\necho 'tmux 1.8'\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    unsupported = start_server(runtime, env=supported_env)
+    try:
+        result = unsupported.request("tools/call", {"name": "list_agents", "arguments": {}})["result"]
+        assert result["isError"] is True
+        assert "tmux 2.6 or newer is required" in result["content"][0]["text"]
+    finally:
+        unsupported.close()
+
+
 def test_initialize_and_tools_list_expose_only_mcp_operations(runtime):
     client = start_server(runtime)
     try:
@@ -184,7 +340,6 @@ def test_spawn_tool_explains_json_object_for_multiline_shell_calls(runtime):
         tools = client.request("tools/list")["result"]["tools"]
         spawn = next(tool for tool in tools if tool["name"] == "spawn_agent")
         description = spawn["description"].lower()
-        assert "list_agents keepalive every 60 seconds" in description
         assert "freehand mcp call subagents spawn_agent -" in description
         assert "stdin" in description
         assert "json object" in description
@@ -197,7 +352,7 @@ def test_spawn_tool_explains_json_object_for_multiline_shell_calls(runtime):
 
 def test_spawn_creates_a_missing_workdir_before_launch(runtime):
     home, _, _ = runtime
-    workdir = home.parent / "new-project" / "server"
+    workdir = home / "new-project" / "server"
     assert not workdir.exists()
     client = start_server(runtime)
     try:
@@ -245,6 +400,31 @@ def test_invalid_tool_arguments_are_reported_as_tool_errors(runtime):
         assert result["isError"] is True
         assert "task" in result["content"][0]["text"]
     finally:
+        client.close()
+
+
+def test_tools_call_starts_isolated_tmux_daemon_and_uses_its_ipc_socket(runtime):
+    home, _, env = runtime
+    client = start_server(runtime)
+    spawned = None
+    try:
+        spawned = client.call("spawn_agent", {"task": "HOLD while checking service routing"})
+        assert spawned["status"] == "running"
+        service_sockets = list((home / "subagents" / "svc").glob("*/s"))
+        assert len(service_sockets) == 1 and service_sockets[0].is_socket()
+        rows = _tmux_command_rows(env)
+        assert rows
+        assert all("-L" in row["args"] for row in rows)
+        assert all(row["args"][row["args"].index("-L") + 1] == "freehand-subagents-supervisor" for row in rows)
+        assert all(row["tmux_env_present"] is False for row in rows)
+        assert any("new-session" in row["args"] for row in rows)
+        assert all(row["args"][row["args"].index("-L") + 1] not in {"default", "my"} for row in rows)
+    finally:
+        if spawned is not None and client.process.poll() is None:
+            try:
+                client.call("stop_agent", {"agent_id": spawned["agent_id"]})
+            except (BrokenPipeError, OSError):
+                pass
         client.close()
 
 
@@ -335,64 +515,33 @@ def test_stop_agent_kills_its_entire_process_group(runtime):
         client.close()
 
 
-def test_sessions_are_isolated_and_shutdown_reaps_process_group(runtime):
-    home, _, env = runtime
+def test_adapter_disconnect_does_not_stop_agent_and_new_adapter_can_stop_it(runtime):
+    home, _, _ = runtime
     first = start_server(runtime)
-    spawned = first.call("spawn_agent", {"task": "HOLD until server exits"})
+    second = None
+    spawned = first.call("spawn_agent", {"task": "HOLD across adapter disconnect"})
     pid_file = home / (spawned["session_id"] + ".grandchild.pid")
-    assert _eventually(pid_file.exists)
-    grandchild = int(pid_file.read_text())
-    state_path = next((home / "subagents").rglob("state.json"))
-    first.close()
-    assert _eventually(lambda: not _pid_is_running(grandchild))
-    second = start_server(runtime)
     try:
-        listed = second.call("list_agents")["agents"]
-        assert listed[0]["status"] == "stopped"
-    finally:
-        second.close()
-
-    isolated_env = env.copy()
-    isolated_env["FREEHAND_SESSION"] = "another-root-session"
-    isolated = start_server((home, Path("/nonexistent"), isolated_env))
-    try:
-        assert isolated.call("list_agents") == {"agents": []}
-    finally:
-        isolated.close()
-    assert json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped"
-
-
-def test_active_agent_keeps_persistent_mcp_proxy_alive(runtime):
-    home, root, env = runtime
-    env = env.copy()
-    env["FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S"] = "0.05"
-    client = start_server((home, root, env))
-    spawned = None
-    try:
-        spawned = client.call("spawn_agent", {"task": "HOLD until explicitly stopped"})
-        pid_file = home / (spawned["session_id"] + ".grandchild.pid")
         assert _eventually(pid_file.exists)
+        grandchild = int(pid_file.read_text())
+        first.close()
+        assert _pid_is_running(grandchild), "adapter EOF stopped its active child process group"
 
-        def keepalive_was_sent():
-            if not (home / "fake-freehand.jsonl").exists():
-                return False
-            rows = [json.loads(line) for line in (home / "fake-freehand.jsonl").read_text().splitlines()]
-            return any(row.get("kind") == "mcp_keepalive" for row in rows)
-
-        assert _eventually(keepalive_was_sent), "active child did not keep its persistent MCP proxy alive"
-        assert _pid_is_running(int(pid_file.read_text()))
-        stopped = client.call("stop_agent", {"agent_id": spawned["agent_id"]})
-        assert stopped["status"] == "stopped"
+        second = start_server(runtime)
+        listed = second.call("list_agents")["agents"]
+        row = next(item for item in listed if item["agent_id"] == spawned["agent_id"])
+        assert row["status"] == "running"
+        assert second.call("stop_agent", {"agent_id": spawned["agent_id"]})["status"] == "stopped"
+        assert _eventually(lambda: not _pid_is_running(grandchild))
+        starts = [row for row in _tmux_command_rows(runtime[2]) if "new-session" in row["args"]]
+        assert len(starts) == 1, "a fresh adapter started a duplicate supervisor daemon"
     finally:
-        if spawned is not None and client.process.poll() is None:
-            try:
-                client.call("stop_agent", {"agent_id": spawned["agent_id"]})
-            except (BrokenPipeError, OSError):
-                pass
-        client.close()
+        if second is not None:
+            second.close()
+        first.close()
 
 
-def test_second_server_does_not_stop_agent_owned_by_first_server(runtime):
+def test_second_adapter_does_not_stop_agent_owned_by_first_adapter(runtime):
     home, _, _ = runtime
     first = start_server(runtime)
     second = None
@@ -412,16 +561,14 @@ def test_second_server_does_not_stop_agent_owned_by_first_server(runtime):
         second = None
         assert _pid_is_running(grandchild)
         assert first.call("list_agents")["agents"][0]["status"] == "running"
+        assert first.call("stop_agent", {"agent_id": spawned["agent_id"]})["status"] == "stopped"
+        assert _eventually(lambda: not _pid_is_running(grandchild))
     finally:
         if second is not None:
             second.close()
         first.close()
 
-    if grandchild is not None:
-        assert _eventually(lambda: not _pid_is_running(grandchild))
-
-
-def test_server_restart_reaps_orphaned_process_group(runtime):
+def test_adapter_sigkill_does_not_restart_orphan_supervisor(runtime):
     home, _, _ = runtime
     client = start_server(runtime)
     restarted = None
@@ -442,12 +589,12 @@ def test_server_restart_reaps_orphaned_process_group(runtime):
         restarted = start_server(runtime)
         rows = restarted.call("list_agents")["agents"]
         row = next(item for item in rows if item["agent_id"] == spawned["agent_id"])
-        assert row["status"] == "stopped"
-        assert row["error"] == "server restarted"
+        assert row["status"] == "running"
+        assert _pid_is_running(grandchild)
+        assert restarted.call("stop_agent", {"agent_id": spawned["agent_id"]})["status"] == "stopped"
         assert _eventually(lambda: not _pid_is_running(grandchild))
         state = json.loads(state_path.read_text())
         assert state["agents"][spawned["agent_id"]]["status"] == "stopped"
-        assert state["agents"][spawned["agent_id"]]["error"] == "server restarted"
     finally:
         if client.process.poll() is None:
             client.process.send_signal(signal.SIGKILL)
@@ -462,18 +609,77 @@ def test_server_restart_reaps_orphaned_process_group(runtime):
 
 
 @pytest.mark.parametrize("signal_number", [15, 2])
-def test_termination_signals_stop_process_groups_and_persist_status(runtime, signal_number):
+def test_adapter_termination_signal_leaves_daemon_and_child_running(runtime, signal_number):
     home, _, _ = runtime
     client = start_server(runtime)
     spawned = client.call("spawn_agent", {"task": "HOLD until signalled"})
     pid_file = home / (spawned["session_id"] + ".grandchild.pid")
     assert _eventually(pid_file.exists)
     grandchild = int(pid_file.read_text())
-    state_path = next((home / "subagents").rglob("state.json"))
     client.process.send_signal(signal_number)
-    client.process.wait(timeout=5)
-    assert _eventually(lambda: not _pid_is_running(grandchild))
-    assert json.loads(state_path.read_text())["agents"][spawned["agent_id"]]["status"] == "stopped"
+    assert client.process.wait(timeout=5) == 128 + signal_number
+    assert _pid_is_running(grandchild), "adapter signal stopped its daemon-owned child"
+    fresh = start_server(runtime)
+    try:
+        row = next(row for row in fresh.call("list_agents")["agents"]
+                   if row["agent_id"] == spawned["agent_id"])
+        assert row["status"] == "running"
+        assert fresh.call("stop_agent", {"agent_id": spawned["agent_id"]})["status"] == "stopped"
+        assert _eventually(lambda: not _pid_is_running(grandchild))
+    finally:
+        fresh.close()
+
+
+def test_bounded_wait_on_one_adapter_does_not_block_another_adapters_stop_and_list(runtime):
+    home, _, _ = runtime
+    waiting = start_server(runtime)
+    controlling = None
+    wait_result = {}
+    wait_error = {}
+    waiter = None
+    spawned = None
+    try:
+        spawned = waiting.call("spawn_agent", {"task": "HOLD during bounded wait"})
+        pid_file = home / (spawned["session_id"] + ".grandchild.pid")
+        assert _eventually(pid_file.exists)
+
+        def wait_for_agent():
+            try:
+                wait_result.update(waiting.request("tools/call", {
+                    "name": "wait_agent",
+                    "arguments": {"agent_id": spawned["agent_id"], "timeout_s": 30},
+                })["result"])
+            except Exception as exc:  # noqa: BLE001
+                wait_error["error"] = exc
+
+        waiter = threading.Thread(target=wait_for_agent, daemon=True)
+        waiter.start()
+        time.sleep(0.1)
+        controlling = start_server(runtime)
+        started = time.monotonic()
+        rows = controlling.call("list_agents")["agents"]
+        assert time.monotonic() - started < 2
+        assert next(row for row in rows if row["agent_id"] == spawned["agent_id"])["status"] == "running"
+        started = time.monotonic()
+        stopped = controlling.call("stop_agent", {"agent_id": spawned["agent_id"]})
+        assert time.monotonic() - started < 2
+        assert stopped["status"] == "stopped"
+        waiter.join(timeout=3)
+        assert not waiter.is_alive(), "bounded wait remained blocked after another adapter stopped the child"
+        assert not wait_error, wait_error
+        assert wait_result["isError"] is False
+        waited = json.loads(wait_result["content"][0]["text"])
+        assert waited["status"] == "stopped"
+    finally:
+        if waiter is not None and waiter.is_alive() and controlling is not None and spawned is not None:
+            try:
+                controlling.call("stop_agent", {"agent_id": spawned["agent_id"]})
+            except (BrokenPipeError, OSError):
+                pass
+            waiter.join(timeout=3)
+        if controlling is not None:
+            controlling.close()
+        waiting.close()
 
 
 def test_malformed_json_gets_parse_error_and_server_keeps_running(runtime):

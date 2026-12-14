@@ -1,15 +1,19 @@
 """End-to-end settings and agent-file scenarios for the MCP server."""
 
 import json
+import hashlib
 import os
 import signal
+import shutil
+import subprocess
 import threading
+import uuid
 from pathlib import Path
 
 import pytest
 
-from test_server_protocol import SRC, _eventually, _pid_is_running, start_server
-from freehand_subagent_patch.server.supervisor import AgentSupervisor
+from test_server_protocol import SRC, _eventually, _install_isolated_tmux, _pid_is_running, start_server
+from freehand_subagent_patch.server.supervisor import AgentSupervisor, SupervisorError
 
 
 FAKE_FREEHAND = r'''#!/usr/bin/env python3
@@ -83,7 +87,7 @@ print(json.dumps({"type": "result", "status": "done", "summary": "done", "sessio
 
 @pytest.fixture
 def settings_runtime(tmp_path):
-    home = tmp_path / "freehand-home"
+    home = tmp_path.parent / ("fh-" + uuid.uuid4().hex[:8])
     workdir = tmp_path / "project"
     workdir.mkdir()
     root = home / "sessions" / "root-session"
@@ -130,7 +134,108 @@ def settings_runtime(tmp_path):
     env["PATH"] = str(fake.parent) + os.pathsep + env.get("PATH", "")
     env["FREEHAND_HOME"] = str(home)
     env["FREEHAND_SESSION"] = str(root)
-    return home, root, workdir, env
+    cleanup_tmux = _install_isolated_tmux(tmp_path, env)
+    try:
+        yield home, root, workdir, env
+    finally:
+        cleanup_tmux()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _state_path(home, root):
+    tree_key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:32]
+    return home / "subagents" / tree_key / "state.json"
+
+
+def test_root_tree_owner_id_is_persisted_and_reused(settings_runtime):
+    home, root, _, env = settings_runtime
+    first = AgentSupervisor(environ=env)
+    state_path = _state_path(home, root)
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    owner_id = first.tree_owner_id
+    assert saved["tree_owner_id"] == owner_id
+    first.shutdown()
+
+    restarted = AgentSupervisor(environ=env)
+    try:
+        assert restarted.tree_owner_id == owner_id
+        assert json.loads(state_path.read_text(encoding="utf-8"))["tree_owner_id"] == owner_id
+    finally:
+        restarted.shutdown()
+
+
+def test_tree_owner_id_migrates_from_consistent_legacy_records(settings_runtime):
+    home, root, _, env = settings_runtime
+    state_path = _state_path(home, root)
+    state_path.parent.mkdir(parents=True, mode=0o700)
+    legacy = {
+        "version": 1,
+        "root_session": str(root.resolve()),
+        "agents": {
+            "legacy-agent": {
+                "agent_id": "legacy-agent",
+                "tree_owner_id": "legacy-tree-owner",
+                "status": "completed",
+                "worker_active": False,
+            },
+        },
+    }
+    state_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    supervisor = AgentSupervisor(environ=env)
+    try:
+        assert supervisor.tree_owner_id == "legacy-tree-owner"
+        migrated = json.loads(state_path.read_text(encoding="utf-8"))
+        assert migrated["tree_owner_id"] == "legacy-tree-owner"
+    finally:
+        supervisor.shutdown()
+
+
+def test_tree_owner_migration_rejects_conflicting_legacy_ids_before_write(settings_runtime):
+    home, root, _, env = settings_runtime
+    state_path = _state_path(home, root)
+    state_path.parent.mkdir(parents=True, mode=0o700)
+    legacy = {
+        "version": 1,
+        "root_session": str(root.resolve()),
+        "agents": {
+            "legacy-one": {"tree_owner_id": "owner-one", "status": "completed", "worker_active": False},
+            "legacy-two": {"tree_owner_id": "owner-two", "status": "completed", "worker_active": False},
+        },
+    }
+    original = json.dumps(legacy, sort_keys=True)
+    state_path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(SupervisorError, match="conflicting tree owner ids"):
+        AgentSupervisor(environ=env)
+
+    assert state_path.read_text(encoding="utf-8") == original
+
+
+def test_nested_supervisor_uses_root_ledger_tree_owner_id(settings_runtime):
+    home, root, workdir, env = settings_runtime
+    root_supervisor = AgentSupervisor(environ=env)
+    owner_id = root_supervisor.tree_owner_id
+    child = home / "sessions" / "nested-session"
+    child.mkdir()
+    (child / "config.json").write_text(json.dumps({"workdir": str(workdir), "model": "child-model"}))
+    (child / "session.json").write_text(json.dumps({
+        "id": child.name,
+        "root_id": root.name,
+        "root_session": str(root.resolve()),
+        "depth": 1,
+        "tree_owner_id": "stale-session-owner",
+    }))
+    nested_env = env.copy()
+    nested_env["FREEHAND_SESSION"] = str(child)
+
+    nested = AgentSupervisor(environ=nested_env)
+    try:
+        assert nested.tree_owner_id == owner_id
+        assert nested.state_path == root_supervisor.state_path
+    finally:
+        nested.shutdown()
+        root_supervisor.shutdown()
 
 
 def _observe(home, session_id):
@@ -388,7 +493,20 @@ def test_root_server_shutdown_kills_nested_process_groups(settings_runtime):
         state = json.loads(state_path.read_text())
         pids = [record["pgid"] for record in state["agents"].values()]
         root_client.close()
+        service_key = hashlib.sha256(os.fsencode(str(root.resolve()))).hexdigest()[:24]
+        tmux_wrapper = Path(env["PATH"].split(os.pathsep, 1)[0]) / "tmux"
+        killed = subprocess.run(
+            [str(tmux_wrapper), "-f", "/dev/null", "-L", "freehand-subagents-supervisor",
+             "kill-session", "-t", "fhsa-" + service_key],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False,
+        )
+        assert killed.returncode == 0, killed.stderr
         assert _eventually(lambda: all(not _pid_is_running(pid) for pid in pids))
+        assert _eventually(
+            lambda: all(record.get("status") == "stopped" for record in
+                        json.loads(state_path.read_text())["agents"].values()),
+            timeout=5,
+        )
         state = json.loads(state_path.read_text())
         statuses = {
             agent_id: {

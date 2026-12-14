@@ -7,7 +7,9 @@ import signal
 import sys
 from typing import Any
 
+from .ipc import IPCError, call_tool
 from .supervisor import AgentSupervisor, SupervisorError
+from .tmux_service import TmuxServiceError, ensure_service
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -16,9 +18,7 @@ SERVER_INFO = {"name": "freehand-subagents", "version": "0.1.0"}
 TOOLS = [
     {
         "name": "spawn_agent",
-        "description": ("Start a child FreeHand session for a task. While agents are active, the server sends "
-                        "a lightweight list_agents keepalive every 60 seconds so FreeHand's persistent MCP proxy "
-                        "does not stop their work after its idle timeout. Arguments must be a JSON object; raw task text "
+        "description": ("Start a child FreeHand session for a task. Arguments must be a JSON object; raw task text "
                         "by itself is invalid. For a multiline task from Bash, convert the here-document text to JSON "
                         "and pipe it to `freehand mcp call subagents spawn_agent -`, for example: "
                         "`python3 -c 'import json,sys; print(json.dumps({\"task\":sys.stdin.read()}, "
@@ -103,23 +103,30 @@ def _tool_result(value: Any, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": is_error}
 
 
-def _dispatch_tool(supervisor: AgentSupervisor, name: Any, arguments: Any) -> dict[str, Any]:
+_TOOL_ARGUMENTS = {
+    "spawn_agent": {"task", "agent", "workdir", "model", "reasoning_effort", "max_concurrent", "fork_context"},
+    "send_message": {"agent_id", "message"},
+    "wait_agent": {"agent_id", "timeout_s"},
+    "stop_agent": {"agent_id"},
+    "list_agents": set(),
+}
+
+
+def _validate_tool(name: Any, arguments: Any) -> tuple[str, dict[str, Any]]:
     if not isinstance(name, str) or not name:
         raise SupervisorError("tool name must be a non-empty string.")
     if not isinstance(arguments, dict):
         raise SupervisorError("arguments must be a JSON object.")
-    allowed = {
-        "spawn_agent": {"task", "agent", "workdir", "model", "reasoning_effort", "max_concurrent", "fork_context"},
-        "send_message": {"agent_id", "message"},
-        "wait_agent": {"agent_id", "timeout_s"},
-        "stop_agent": {"agent_id"},
-        "list_agents": set(),
-    }
-    if name not in allowed:
+    if name not in _TOOL_ARGUMENTS:
         raise SupervisorError("unknown MCP tool.")
-    extra = set(arguments) - allowed[name]
+    extra = set(arguments) - _TOOL_ARGUMENTS[name]
     if extra:
         raise SupervisorError("unexpected argument: " + sorted(extra)[0])
+    return name, arguments
+
+
+def _dispatch_tool(supervisor: AgentSupervisor, name: Any, arguments: Any) -> dict[str, Any]:
+    name, arguments = _validate_tool(name, arguments)
     if name == "spawn_agent":
         return supervisor.spawn(
             arguments.get("task"), arguments.get("workdir"), agent=arguments.get("agent"),
@@ -135,7 +142,7 @@ def _dispatch_tool(supervisor: AgentSupervisor, name: Any, arguments: Any) -> di
     return supervisor.list_agents()
 
 
-def _handle(supervisor: AgentSupervisor, request: Any) -> dict[str, Any] | None:
+def _handle(request: Any) -> dict[str, Any] | None:
     if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
         return _rpc_error(request.get("id") if isinstance(request, dict) else None, -32600, "Invalid Request")
     has_id = "id" in request
@@ -168,9 +175,11 @@ def _handle(supervisor: AgentSupervisor, request: Any) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
         try:
-            result = _dispatch_tool(supervisor, params.get("name"), params.get("arguments", {}))
+            name, arguments = _validate_tool(params.get("name"), params.get("arguments", {}))
+            service = ensure_service()
+            result = call_tool(service.socket_path, name, arguments)
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(result)}
-        except SupervisorError as exc:
+        except (SupervisorError, IPCError, TmuxServiceError) as exc:
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(str(exc), is_error=True)}
         except Exception as exc:  # noqa: BLE001
             return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result("server error: " + str(exc), is_error=True)}
@@ -189,11 +198,6 @@ def _signal_exit(signum: int, _frame: Any) -> None:
 
 
 def main() -> int:
-    try:
-        supervisor = AgentSupervisor()
-    except SupervisorError as exc:
-        print(str(exc), file=sys.stderr, flush=True)
-        return 2
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, _signal_exit)
     try:
@@ -203,14 +207,12 @@ def main() -> int:
             except (UnicodeDecodeError, ValueError):
                 _write(_rpc_error(None, -32700, "Parse error"))
                 continue
-            response = _handle(supervisor, request)
+            response = _handle(request)
             if response is not None:
                 _write(response)
         return 0
     except KeyboardInterrupt:
         return 128 + (_LAST_SIGNAL or signal.SIGINT)
-    finally:
-        supervisor.shutdown()
 
 
 if __name__ == "__main__":

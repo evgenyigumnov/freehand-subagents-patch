@@ -19,6 +19,7 @@ versions, and the source checksums declared by the patch catalog. Other
 platforms, installation types, and FreeHand versions are unsupported.
 
 The package requires Python 3.9 or newer and has no runtime dependencies.
+The supervisor runtime requires tmux 2.6 or newer.
 
 ## Install the package
 
@@ -42,16 +43,31 @@ Installing the package does not modify FreeHand.
 Register the server with the current FreeHand installation:
 
 ```bash
-freehand mcp add subagents --persistent \
+freehand mcp add subagents \
   --env 'FREEHAND_SESSION=${FREEHAND_SESSION}' \
-  --env 'FREEHAND_SUBAGENT_MCP_NAME=subagents' \
   -- freehand-subagents-mcp
 ```
 
-FreeHand expands `${FREEHAND_SESSION}` for each MCP request. The server keeps
-one child-agent tree per root FreeHand session. The persistent MCP process is
-started on demand and runs in the background. The first request can inspect
-the registered tools:
+FreeHand expands `${FREEHAND_SESSION}` when it starts the MCP command. The
+stdio MCP process is a stateless adapter: it handles initialization, ping, and
+tool discovery itself, then forwards tool calls over a private Unix socket.
+The first tool call starts a detached supervisor daemon for that canonical
+FreeHand session in a dedicated tmux server named
+`freehand-subagents-supervisor`. The service never uses the default tmux
+server. Root and nested sessions have separate daemons and share the root
+tree's state ledger and concurrency limits.
+
+The supervisor stays alive while it owns active work. When no owned work
+remains, it shuts down after 60 seconds by default. Set
+`FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S` in the MCP command environment to change
+that grace period. A root daemon watches active work across its tree; a nested
+daemon watches work owned by its own session. Normal daemon shutdown cleans up
+its child process groups and records their statuses.
+
+`--persistent` is optional. It changes how FreeHand manages the short-lived
+stdio adapter, not the supervisor's lifetime. Existing registrations with
+`--persistent` continue to work, but the supervisor no longer needs that proxy
+to stay alive. To inspect the registered tools:
 
 ```bash
 freehand mcp tools subagents
@@ -102,15 +118,44 @@ reasoning effort to the nearest level FreeHand reports for the model. If the
 service metadata has no levels, it omits the `--effort` CLI override and returns
 a warning; the child uses settings from its FreeHand session configuration.
 
-The server owns each child process group. While any owned agent is active, it
-sends a lightweight `list_agents` keepalive every 60 seconds to the configured
-persistent MCP proxy. This prevents FreeHand's five-minute idle timeout from
-stopping long-running agents. The keepalive stops when the owned agents finish;
-an explicit server shutdown or termination still stops its child process
-groups. The default MCP registration name is `subagents`; set
-`FREEHAND_SUBAGENT_MCP_NAME` in the server registration if you use another
-name. The optional `FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S` setting can lower
-the interval, but must be less than 240 seconds.
+The daemon uses a private socket below `FREEHAND_HOME`; its service directory
+is mode `0700` and its socket is mode `0600`. Startup is serialized per
+session, and stale sockets are checked before recovery. The daemon receives its
+environment through a temporary mode-`0600` bootstrap file in a mode-`0700`
+directory; it removes the file after loading it. Provider credentials and the
+caller's `TMUX` value are not placed in tmux command arguments or its server
+environment.
+
+tmux does not survive a host reboot, and `SIGKILL` cannot run graceful cleanup.
+If the daemon is killed without cleanup, a later service startup uses recorded
+PID and process-start metadata to recover stale child process groups when those
+processes are still present. This recovery is best effort. A graceful daemon
+stop, including `SIGTERM`, `SIGINT`, or tmux session shutdown, cleans up owned
+children.
+
+### Migrating an existing registration
+
+Before updating from a version that ran the supervisor inside the stdio MCP
+process, stop spawning new work. Wait for old children to finish or explicitly
+stop them through the old server. Remove the old registration to prevent new
+calls, then close/restart FreeHand and let the old persistent proxy exit (its
+idle timeout is five minutes). The old process's in-memory supervisor does not
+transfer child ownership to the new daemon. After the old proxy has exited,
+update the package and register it again without `--persistent`:
+
+```bash
+freehand mcp remove subagents
+# Close/restart FreeHand and wait for the old persistent proxy to exit.
+# Update the freehand-subagent-patch package using its install method.
+freehand mcp add subagents \
+  --env 'FREEHAND_SESSION=${FREEHAND_SESSION}' \
+  -- freehand-subagents-mcp
+```
+
+Do not run the old proxy and the new daemon as concurrent supervisors for the
+same tree. Removing the new registration prevents future MCP calls but does
+not itself stop a running daemon; stop active agents first, or allow the
+daemon's idle grace period to expire.
 
 To remove the registration later:
 
@@ -118,10 +163,10 @@ To remove the registration later:
 freehand mcp remove subagents
 ```
 
-Removing the registration prevents later requests and keepalive calls from
-using this server. Stop active agents before removing the registration if they
-should not continue in the background; otherwise they can be stopped when the
-proxy reaches its idle timeout.
+Removing the registration prevents later MCP requests from reaching this
+server. Stop active agents before removing it if they should not continue in
+the background; otherwise the supervisor continues until its work completes
+and then exits after the idle grace period.
 
 ## Agent definitions and defaults
 

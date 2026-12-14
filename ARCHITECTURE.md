@@ -4,7 +4,7 @@
 
 `freehand-subagent-patch` contains two independent components:
 
-- A standalone MCP server that supervises child FreeHand processes. It is registered with FreeHand through the existing `freehand mcp add` command and runs as a background stdio server.
+- A stateless stdio MCP adapter and a tmux-hosted service that supervises child FreeHand processes. The adapter is registered with FreeHand through the existing `freehand mcp add` command.
 - A version-specific patcher for optional FreeHand integrations. It offers two independently installable patches: `/subagents` inspection and asynchronous steering of a running Bash tool call.
 
 The MCP server does not modify FreeHand. The `/subagents` inspection patch changes only `src/freehand/ui.py`. The async shell-steering patch changes `src/freehand/runtime/agent.py` and `src/freehand/ui.py`. Neither patch adds native model tools. The MCP server remains reachable through FreeHand's existing MCP client commands from Bash.
@@ -15,19 +15,22 @@ The patcher currently supports only Ubuntu with the official FreeHand `uv tool` 
 
 ## Confirmed decisions
 
-- The subagent orchestration and lifecycle live entirely in a separate MCP server process.
+- The subagent orchestration and lifecycle live in a separate MCP service; the stdio MCP adapter does not own child processes.
 - The user sends instructions only to the root orchestrator. A selected child opens in a read-only activity view with no message input or cancellation action; Escape returns to the orchestrator and leaves the child running.
 - The `/subagents` inspection patch and the async shell-steering patch are independently installable and restorable.
-- Register the server with FreeHand using:
+- Register the stdio adapter with FreeHand without `--persistent` by default:
 
   ```bash
-  freehand mcp add subagents --persistent \
+  freehand mcp add subagents \
     --env 'FREEHAND_SESSION=${FREEHAND_SESSION}' \
     -- freehand-subagents-mcp
   ```
 
-  FreeHand expands `FREEHAND_SESSION` from the process that makes each MCP request. Its persistent MCP proxy therefore scopes the server instance to the active root session.
-- The server owns every child process group it starts. While any child is active, it sends a lightweight keepalive through the configured persistent MCP proxy every 60 seconds so the proxy's five-minute idle timeout does not stop the work. Explicit shutdown or termination still leads to child cleanup and recorded statuses. If keepalives fail long enough for the proxy to shut down, the normal cleanup applies. Cleanup after an uncatchable process kill is not guaranteed.
+- FreeHand expands `FREEHAND_SESSION` when it starts the MCP command. `--persistent` remains optional, but only affects the adapter/proxy lifecycle; it is not required for supervisor lifetime.
+- The stdio adapter handles initialize, ping, and tool discovery locally. Each validated tool call connects to a per-session supervisor daemon over a private Unix socket.
+- Each canonical FreeHand session has a detached daemon hosted by the dedicated tmux server `freehand-subagents-supervisor`. Root and nested daemons use distinct tmux sessions and share the root-tree ledger and stable `tree_owner_id`.
+- The daemon owns child process groups and runs normal cleanup after an explicit graceful stop or after its idle grace expires. The idle grace defaults to 60 seconds and is configured with `FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S`.
+- tmux 2.6 or newer is required. The MCP service never uses the default tmux server. tmux does not survive host reboot; recovery after `SIGKILL` is best effort.
 - The `/subagents` inspection patch changes only `src/freehand/ui.py`. The separate async shell-steering patch changes the agent runtime and TUI; it does not add native model tools or change the MCP server's ownership of subagents.
 - Patching remains opt-in. The existing `patch-tui` operation continues to mean `/subagents` inspection; the async shell-steering patch has its own selection and state.
 - Agent-issued Bash calls remain synchronous unless a user message arrives while one is running. Then that call continues in the background, the root agent receives the message, and subsequent Bash calls are synchronous unless they are steered the same way.
@@ -44,8 +47,8 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 
 | Existing source | Verified behavior | Architectural consequence |
 | --- | --- | --- |
-| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and proxy calls through a background daemon. The persistent proxy serializes requests, its client timeout defaults to 120 seconds, and it shuts down after five minutes without a request. | Register with `--persistent`; keep blocking tool calls bounded, send periodic keepalive requests while children run, and treat stdio closure as server shutdown. |
-| `src/freehand/cli.py`, `cmd_mcp` | `freehand mcp add NAME -- COMMAND ...` stores a server command; `--persistent` enables the background proxy; `--env NAME=VALUE` accepts `${VAR}` substitutions. `freehand mcp tools` and `freehand mcp call` reach tools from Bash. | The model uses MCP through the existing Bash path. No FreeHand model-tool registration is needed. |
+| `src/freehand/mcp.py`, `PersistentClient`, `serve_daemon` | FreeHand can launch an stdio MCP server on demand and optionally proxy calls through a background daemon. The persistent proxy serializes requests, its client timeout defaults to 120 seconds, and it shuts down after five minutes without a request. | Register without `--persistent` by default. If enabled, the proxy only manages the stateless adapter; the separate tmux daemon owns child work and is independent of adapter EOF. Keep tool waits bounded. |
+| `src/freehand/cli.py`, `cmd_mcp` | `freehand mcp add NAME -- COMMAND ...` stores a server command; `--persistent` enables the optional background proxy; `--env NAME=VALUE` accepts `${VAR}` substitutions. `freehand mcp tools` and `freehand mcp call` reach tools from Bash. | The model uses MCP through the existing Bash path. No FreeHand model-tool registration is needed. |
 | `src/freehand/runtime/shellenv.py` and `runtime/agent.py`, `tool_bash` | Bash subprocesses receive `FREEHAND_SESSION` and `FREEHAND_HOME`. | The MCP server command can select and isolate the current FreeHand root session. |
 | `src/freehand/session.py`, `sessions_dir`, `create` | Sessions and transcripts are stored separately under the FreeHand home. A session config contains its workdir and resolved provider/model settings. | The external server can launch independent sessions and default their workdir/model from the selected root session. |
 | `src/freehand/ui.py`, `run_headless`; `src/freehand/runtime/agent.py`, `Agent.run`; `src/freehand/cli.py`, `main`; `src/freehand/session.py`, `model_efforts` | In `freehand -p --json`, the `session` event is emitted immediately before `Agent.run()` loads the session config, task, and transcript. The CLI accepts model/provider/effort overrides before creating the session, and `session.model_efforts()` reports known service capabilities offline. | Pass inherited and agent-selected model settings as CLI arguments before launch; include agent instructions in the task text. Fit a requested effort to the nearest level when FreeHand reports a non-empty list. If its service metadata lists no levels, omit the `--effort` CLI override and return a warning; the child uses its FreeHand session configuration. Use the event to capture the exact child session ID/path, not as a synchronization barrier for changing files. Follow-ups resume that same session through `freehand -p --resume`; the server does not edit provider transcripts directly. |
@@ -84,26 +87,54 @@ For the supported FreeHand `0.1.5` release, the catalog pins upstream commit `50
 | `subagents` | `patches/freehand/0.1.5/freehand-subagents.patch` | `src/freehand/ui.py` |
 | `async-shell-steering` | `patches/freehand/0.1.5/freehand-async-shell.patch` | `src/freehand/runtime/agent.py`, `src/freehand/ui.py` |
 
-### MCP server command
+### MCP adapter and supervisor service
 
-`freehand-subagents-mcp` is a separate stdlib-only process. It owns:
+`freehand-subagents-mcp` is the stdlib-only, stateless stdio adapter. It handles
+MCP initialize, ping, and tool discovery without starting a daemon. For
+`tools/call`, it validates the tool name and argument keys, asks
+`tmux_service` to locate or start the current session's daemon, and forwards
+the call over a versioned, bounded JSON-line IPC request. Closing stdin or
+signalling the adapter closes that request and does not shut down the daemon.
 
-- MCP initialize, tool discovery, and tool calls for `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, and `list_agents`.
-- A session-scoped tree and status store below `FREEHAND_HOME`.
-- Child FreeHand process groups, session directories, logs, results, and shutdown cleanup.
-- Agent Markdown lookup and global depth/concurrency defaults.
+The host must have tmux 2.6 or newer. The service uses a dedicated tmux server
+namespace named `freehand-subagents-supervisor` and a short hash-derived tmux
+session name for each canonical `FREEHAND_SESSION`. It never uses the default
+tmux server. A per-session `fcntl` lock serializes startup; the adapter
+health-checks a running service and refuses to create a duplicate if a tmux
+session exists without a healthy socket. Missing or unsupported tmux returns a
+clear tool error.
 
-The server receives the current FreeHand session through `FREEHAND_SESSION`. It reads that session's config and workdir. Child sessions keep separate transcripts; inherited provider/model settings are passed to the FreeHand CLI before it creates the child. Agent-role instructions are added to the assigned task. Requested reasoning effort is fitted to the nearest level FreeHand reports for the model. If the service metadata lists no levels, the server omits the `--effort` CLI override and returns a warning with the child status; the child uses its FreeHand session configuration. A requested full-context fork uses FreeHand's existing `session.fork()` to copy only the selected FreeHand session transcript; the server cannot access a separate MCP host conversation.
+Service directories live below `$FREEHAND_HOME/subagents/svc/<session-hash>`
+with mode `0700`; the Unix socket has mode `0600`. The daemon environment is
+passed through a temporary JSON bootstrap file with mode `0600` in a `0700`
+directory. The daemon validates and removes the file when it loads it. tmux
+commands receive a filtered environment, so provider credentials, arbitrary
+caller variables, and `TMUX` are not placed in command arguments or the tmux
+server environment.
+
+The daemon owns the `AgentSupervisor`, IPC server, and child process groups.
+Each session daemon reads that session's config and workdir. Child sessions
+keep separate transcripts; inherited provider/model settings are passed to
+the FreeHand CLI before it creates a child. Agent-role instructions are added
+to the assigned task. Requested reasoning effort is fitted to the nearest
+level FreeHand reports for the model. If service metadata lists no levels, the
+server omits the `--effort` CLI override and returns a warning with child
+status; the child uses its FreeHand session configuration. A requested
+full-context fork uses FreeHand's existing `session.fork()` to copy only the
+selected FreeHand session transcript; the server cannot access a separate MCP
+host conversation.
 
 The parent workdir is the default for a child. An explicit absolute `workdir` is created, including missing parent directories, before the child starts.
 
-`wait_agent` uses a 10-second default wait and caps each request at 30 seconds. When the child is still active, the response carries its current status and `wait_timed_out: true`. The caller should return that status to the orchestrator instead of keeping a Bash tool call alive in a polling loop; a later MCP request can check again. This bound leaves the FreeHand persistent MCP proxy free to handle a later status or follow-up request instead of timing out behind an unbounded wait.
+`wait_agent` uses a 10-second default wait and caps each request at 30 seconds. The IPC request timeout is 35 seconds. When the child is still active, the response carries its current status and `wait_timed_out: true`; a later tool call can check again. The daemon accepts concurrent bounded IPC requests so another adapter can request `stop_agent` or `list_agents` while a `wait_agent` call is in progress.
 
-Each child session records its parent, tree root, depth, and concurrency budget. Nested MCP server instances resolve that lineage and share a file-locked ledger keyed by the tree root. This lets depth and concurrency limits apply across the tree and lets stopping an agent or shutting down the root server terminate its descendants' process groups.
+Each child session records its parent, tree root, depth, and concurrency budget. Nested session daemons resolve that lineage and share a file-locked ledger keyed by the tree root. This lets depth and concurrency limits apply across the tree and lets stopping an agent or shutting down the root daemon terminate its descendants' process groups.
 
 Follow-up messages are queued by the server and delivered by launching `freehand -p --resume <child-session-id>` after the active child turn finishes. FreeHand serializes the follow-up in its normal provider/session format. The server does not directly edit transcripts.
 
-The FreeHand MCP proxy starts the stdio process on demand and may stop it after five minutes without a request. While this supervisor owns active work, a keepalive thread sends `freehand mcp call <server-name> list_agents` every 60 seconds through the same persistent proxy. It stops sending keepalives after the owned work completes. EOF and termination signals still mean server shutdown: stop all child process groups, update persisted statuses, and exit. A failed keepalive is reported to stderr; if the proxy later shuts down, normal child cleanup applies.
+The MCP tool names and argument/result contracts remain unchanged. `FREEHAND_SESSION` selects the per-session daemon; `FREEHAND_HOME` defaults to `~/.freehand` and stores service state and the shared tree ledger. A root daemon remains alive while any active child in its tree needs supervision. A nested daemon remains alive while it owns active work. Once no work remains, the daemon waits for the configured idle grace (60 seconds by default, set with `FREEHAND_SUBAGENT_SUPERVISOR_IDLE_S`), calls normal supervisor cleanup, removes its socket, and exits. Empty dedicated tmux servers are allowed to exit when their last session ends.
+
+The root ledger persists a stable `tree_owner_id` shared by root and nested daemons. Existing consistent legacy records can initialize the owner ID during migration; conflicting IDs are rejected before writes. This keeps tree ownership stable across daemon restarts.
 
 ### Subagent TUI inspection patch
 
@@ -117,7 +148,7 @@ The FreeHand MCP proxy starts the stdio process on demand and may stop it after 
 
 Escape closes the activity view and returns to the orchestrator. It stops waiting for the view only; the child continues running. The orchestrator can send follow-ups or stop a child through the existing MCP operations.
 
-When it calls FreeHand's persistent MCP client, the UI temporarily supplies the current session in `FREEHAND_SESSION` so the background proxy expands the saved `${FREEHAND_SESSION}` value correctly. It restores the prior environment afterward and does not change saved MCP settings.
+When it calls FreeHand's MCP client, the UI temporarily supplies the current session in `FREEHAND_SESSION` so the MCP command receives the correct session value. It restores the prior environment afterward and does not change saved MCP settings. The command can be registered without `--persistent`; if a persistent proxy is used, it remains separate from supervisor ownership.
 
 The TUI does not spawn, stop, or message children directly. The user sends messages to the root orchestrator, and the orchestrator chooses whether to use MCP operations. The MCP server owns child operations. The patch must not add provider tool schemas or dispatch branches.
 
@@ -150,9 +181,9 @@ Global defaults live in `~/.freehand/config.json` under `subagents`, with `max_d
 
 ## Process lifecycle and shutdown
 
-The server records child process groups before returning from `spawn_agent`, so a simultaneous shutdown can find every launched child. On shutdown it sends `SIGTERM`, waits briefly, then uses `SIGKILL` for any remaining process group. It records `stopped` status and the shutdown reason before exiting. The persistent state is for TUI inspection and recovery; it does not transfer child ownership to a new server process.
+The daemon records child process groups before returning from `spawn_agent`, so shutdown can find every launched child. An idle exit or `SIGTERM`, `SIGINT`, or `SIGHUP` invokes `AgentSupervisor.shutdown()`: it sends `SIGTERM`, waits briefly, then uses `SIGKILL` for any remaining process group, records terminal statuses, closes IPC, and removes the socket. Killing a tmux session delivers a hangup that follows this cleanup path.
 
-A hard crash or `SIGKILL` of the server can bypass cleanup. At startup, the new server checks recorded PIDs, marks dead children stopped/crashed, and may terminate any surviving recorded process groups from the previous server generation before accepting work.
+A daemon `SIGKILL` or host crash can bypass cleanup. On the next service startup, the supervisor checks recorded owner PID/start-time metadata and recovers groups whose owner is no longer alive before accepting work. This recovery is best effort: tmux does not survive a host reboot, and process ownership cannot be guaranteed after reboot, container teardown, or uncatchable termination. The persistent tree ledger preserves stable identity and recovery metadata; it does not transfer an old in-memory persistent proxy's ownership to the new daemon.
 
 The async shell-steering patch gives the interactive root `Agent` ownership of any Bash process it detaches. Background process groups stay tied to that session and are stopped on cancellation or close. Completed output is queued as an agent note and enters the transcript only when the loop reaches a safe boundary; the completion handler must not write concurrently into an in-flight provider request.
 
@@ -169,7 +200,9 @@ The async shell-steering patch gives the interactive root `Agent` ownership of a
 ## Tradeoffs and limits
 
 - The separate server survives independently from a FreeHand terminal turn, but its process lifetime owns its subagents. A server shutdown stops all children.
-- FreeHand's persistent MCP proxy has a five-minute idle timeout. The supervisor keeps it active while agents are running, then allows it to idle out after work completes. Explicit server shutdown still stops children.
+- The stdio adapter may exit after each request. The tmux-hosted daemon owns child lifetimes independently; its configurable idle grace defaults to 60 seconds after owned work ends.
+- tmux 2.6 or newer is an operating-system prerequisite for supervisor service startup. Missing or unsupported tmux produces a tool error. A daemon can recover stale recorded process groups after a crash when the host still has those processes, but there is no reboot-survival guarantee.
+- Existing deployments must drain or stop agents managed by the old in-memory supervisor and stop its persistent proxy before switching versions. The old process's in-memory ownership is not transferred by the shared ledger. See README migration instructions.
 - A child shares the selected workdir by default. Concurrent writers can conflict; the caller should assign separate files or serialize edits.
 - Background Bash can overlap with later agent work in the same workdir. The async patch preserves process/output ownership but does not introduce workdir-wide file locking, so callers should assign separate files or serialize edits.
 - Both FreeHand patches are version-specific. The async shell-steering patch changes runtime behavior and therefore needs pinned source checksums, transactional rollback, and focused lifecycle tests in addition to the UI patch checks.

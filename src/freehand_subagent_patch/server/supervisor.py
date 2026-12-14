@@ -12,7 +12,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -34,9 +33,6 @@ MAX_RESULT_CHARS = 8192
 MAX_TASK_CHARS = 512
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 MAX_WAIT_TIMEOUT_S = 30.0
-DEFAULT_KEEPALIVE_INTERVAL_S = 60.0
-MAX_KEEPALIVE_INTERVAL_S = 240.0
-KEEPALIVE_CALL_TIMEOUT_S = 15.0
 REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
 REASONING_EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MISSING = object()
@@ -199,17 +195,12 @@ class AgentSupervisor:
         self.state_path = self.home / "subagents" / self.tree_key / "state.json"
         self.state_lock_path = self.state_path.with_suffix(".lock")
         self.shutdown_grace_s = shutdown_grace_s
-        self.keepalive_interval_s = self._keepalive_interval(self.environ.get(
-            "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S"))
-        self.mcp_server_name = self.environ.get("FREEHAND_SUBAGENT_MCP_NAME", "subagents").strip() or "subagents"
         self.condition = threading.Condition(threading.RLock())
         self.records: dict[str, dict[str, Any]] = {}
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.threads: dict[str, threading.Thread] = {}
         self.ready_events: dict[str, threading.Event] = {}
         self.stop_events: dict[str, threading.Event] = {}
-        self.keepalive_stop = threading.Event()
-        self.keepalive_thread: threading.Thread | None = None
         self.shutting_down = False
         self.current_config = self._session_config(self.current_session)
         self.root_config = self._session_config(self.root_session)
@@ -219,22 +210,6 @@ class AgentSupervisor:
         self.max_concurrent = limits["max_concurrent"]
         self._baseline: dict[str, dict[str, Any]] = {}
         self._load_state()
-
-    @staticmethod
-    def _keepalive_interval(raw_interval: str | None) -> float:
-        if raw_interval is None:
-            return DEFAULT_KEEPALIVE_INTERVAL_S
-        try:
-            interval = float(raw_interval)
-        except (TypeError, ValueError):
-            raise SupervisorError(
-                "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S must be a positive number below 240 seconds."
-            ) from None
-        if not math.isfinite(interval) or interval <= 0 or interval >= MAX_KEEPALIVE_INTERVAL_S:
-            raise SupervisorError(
-                "FREEHAND_SUBAGENT_KEEPALIVE_INTERVAL_S must be a positive number below 240 seconds."
-            )
-        return interval
 
     @staticmethod
     def _session_config(session_path: Path) -> dict[str, Any]:
@@ -283,11 +258,15 @@ class AgentSupervisor:
                     fcntl.flock(stream, fcntl.LOCK_UN)
 
     def _disk_agents_locked(self) -> dict[str, dict[str, Any]]:
-        data = _read_json(self.state_path, {})
+        data = self._disk_state_locked()
         agents = data.get("agents") if isinstance(data, dict) else None
         if not isinstance(agents, dict):
             return {}
         return {str(key): value for key, value in agents.items() if isinstance(value, dict)}
+
+    def _disk_state_locked(self) -> dict[str, Any]:
+        data = _read_json(self.state_path, {})
+        return data if isinstance(data, dict) else {}
 
     def _refresh_state_locked(self) -> None:
         with self._state_lock():
@@ -308,7 +287,11 @@ class AgentSupervisor:
         dirty = {key for key, value in self.records.items() if self._baseline.get(key) != value}
         dirty.update(key for key in self._baseline if key not in self.records)
         with self._state_lock():
+            state = self._disk_state_locked()
             disk = self._disk_agents_locked()
+            disk_owner = state.get("tree_owner_id")
+            if isinstance(disk_owner, str) and disk_owner and disk_owner != self.tree_owner_id:
+                raise SupervisorError("root ledger tree owner id changed; refusing to write with a stale supervisor.")
             for key in dirty:
                 local_record = self.records.get(key)
                 baseline_record = self._baseline.get(key)
@@ -333,7 +316,12 @@ class AgentSupervisor:
                         disk_record.pop(field, None)
                     else:
                         disk_record[field] = copy.deepcopy(local)
-            _atomic_json(self.state_path, {"version": 1, "root_session": str(self.root_session), "agents": disk})
+            _atomic_json(self.state_path, {
+                "version": 1,
+                "root_session": str(self.root_session),
+                "tree_owner_id": self.tree_owner_id,
+                "agents": disk,
+            })
         for key in set(self.records) | set(disk):
             if key not in disk:
                 self.records.pop(key, None)
@@ -348,7 +336,11 @@ class AgentSupervisor:
 
     def _reserve_record_locked(self, agent_id: str, record: dict[str, Any], requested_budget: int) -> None:
         with self._state_lock():
+            state = self._disk_state_locked()
             disk = self._disk_agents_locked()
+            disk_owner = state.get("tree_owner_id")
+            if isinstance(disk_owner, str) and disk_owner and disk_owner != self.tree_owner_id:
+                raise SupervisorError("root ledger tree owner id changed; refusing to write with a stale supervisor.")
             active = [item for item in disk.values()
                       if item.get("status") in ACTIVE_STATUSES and item.get("worker_active")]
             budget = max([self.max_concurrent, requested_budget] + [
@@ -357,7 +349,12 @@ class AgentSupervisor:
             if len(active) >= budget:
                 raise SupervisorError("tree concurrency limit " + str(budget) + " reached.")
             disk[agent_id] = copy.deepcopy(record)
-            _atomic_json(self.state_path, {"version": 1, "root_session": str(self.root_session), "agents": disk})
+            _atomic_json(self.state_path, {
+                "version": 1,
+                "root_session": str(self.root_session),
+                "tree_owner_id": self.tree_owner_id,
+                "agents": disk,
+            })
         self.records[agent_id] = record
         for key in set(self.records) | set(disk):
             if key == agent_id:
@@ -374,7 +371,32 @@ class AgentSupervisor:
 
     def _load_state(self) -> None:
         with self._state_lock():
+            state = self._disk_state_locked()
             agents = self._disk_agents_locked()
+            stored_owner = state.get("tree_owner_id")
+            if stored_owner is not None and (not isinstance(stored_owner, str) or not stored_owner):
+                raise SupervisorError("root ledger contains an invalid tree owner id.")
+            legacy_owners = {
+                record["tree_owner_id"]
+                for record in agents.values()
+                if isinstance(record.get("tree_owner_id"), str) and record.get("tree_owner_id")
+            }
+            if stored_owner is None and len(legacy_owners) > 1:
+                raise SupervisorError("root ledger has conflicting tree owner ids; refusing migration before writes.")
+            active_legacy_owners = {
+                record["tree_owner_id"]
+                for record in agents.values()
+                if record.get("worker_active") and record.get("status") in ACTIVE_STATUSES
+                and isinstance(record.get("tree_owner_id"), str) and record.get("tree_owner_id")
+            }
+            if stored_owner is not None and any(owner != stored_owner for owner in active_legacy_owners):
+                raise SupervisorError("root ledger has active records with conflicting tree owner ids.")
+            if len(active_legacy_owners) > 1:
+                raise SupervisorError("root ledger has conflicting active tree owner ids.")
+            selected_owner = stored_owner or next(iter(legacy_owners), self.tree_owner_id)
+            self.tree_owner_id = selected_owner
+            self.environ["FREEHAND_SUBAGENT_TREE_OWNER"] = selected_owner
+            metadata_needs_save = state.get("tree_owner_id") != selected_owner
         self.records = copy.deepcopy(agents)
         self._baseline = copy.deepcopy(agents)
         changed = False
@@ -390,7 +412,7 @@ class AgentSupervisor:
                               error="server restarted", updated_at=time.time(), pgid=None, pid=None)
                 record["worker_active"] = False
                 changed = True
-        if changed:
+        if changed or metadata_needs_save:
             self._save_locked()
 
     def _executable(self) -> str:
@@ -547,7 +569,6 @@ class AgentSupervisor:
         return "\n\n".join(sections)
 
     def _start_worker_locked(self, agent_id: str, task: str, resume_id: str | None) -> None:
-        self._start_keepalive_locked()
         thread = threading.Thread(target=self._worker, args=(agent_id, task, resume_id), daemon=True,
                                   name="freehand-subagent-" + agent_id)
         self.threads[agent_id] = thread
@@ -560,33 +581,11 @@ class AgentSupervisor:
             for record in self.records.values()
         )
 
-    def _start_keepalive_locked(self) -> None:
-        if self.keepalive_thread is not None and self.keepalive_thread.is_alive():
-            return
-        self.keepalive_stop.clear()
-        self.keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True,
-                                                name="freehand-subagents-mcp-keepalive")
-        self.keepalive_thread.start()
-
-    def _keepalive_loop(self) -> None:
-        while not self.keepalive_stop.wait(self.keepalive_interval_s):
-            with self.condition:
-                self._refresh_state_locked()
-                if self.shutting_down or not self._owns_active_agents_locked():
-                    return
-            try:
-                completed = subprocess.run(
-                    [self._executable(), "mcp", "call", "--timeout", str(KEEPALIVE_CALL_TIMEOUT_S),
-                     self.mcp_server_name, "list_agents"],
-                    cwd=self.workdir, env=self.environ, check=False, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, timeout=KEEPALIVE_CALL_TIMEOUT_S + 1.0,
-                )
-                if completed.returncode != 0:
-                    print("freehand-subagents-mcp: persistent MCP keepalive failed with exit status " +
-                          str(completed.returncode) + ".", file=sys.stderr, flush=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print("freehand-subagents-mcp: persistent MCP keepalive failed (" +
-                      exc.__class__.__name__ + ").", file=sys.stderr, flush=True)
+    def has_owned_active_agents(self) -> bool:
+        """Whether this supervisor still owns work that requires its daemon."""
+        with self.condition:
+            self._refresh_state_locked()
+            return self._owns_active_agents_locked()
 
     def _emit_session(self, agent_id: str, event: dict[str, Any]) -> None:
         session_id = event.get("id")
@@ -1049,7 +1048,6 @@ class AgentSupervisor:
             if self.shutting_down:
                 return
             self.shutting_down = True
-            self.keepalive_stop.set()
             self._refresh_state_locked()
             active = [agent_id for agent_id, record in self.records.items()
                       if record.get("worker_active") and record.get("tree_owner_id") == self.tree_owner_id and
