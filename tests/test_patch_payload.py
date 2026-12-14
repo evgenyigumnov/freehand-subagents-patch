@@ -51,10 +51,18 @@ def test_subagents_command_is_allowed_while_tui_is_busy():
     ), "/subagents must be added to FreeHand's commands that can run mid-turn"
 
 
-def test_resume_command_is_allowed_while_tui_is_busy():
+def test_resume_command_keeps_freehands_busy_turn_behavior():
     payload = (REPO / _entry()["patch_path"]).read_text(encoding="utf-8")
     hunks = re.split(r"(?m)(?=^@@ )", payload)
-    assert any(
-        "BUSY_OK" in hunk and re.search(r'(?m)^\+.*"/resume"', hunk)
-        for hunk in hunks
-    ), "/resume must be added to FreeHand's commands that can run mid-turn"
+    busy_hunk = next(hunk for hunk in hunks if "BUSY_OK" in hunk)
+    assert not re.search(r'(?m)^\+.*"/resume"', busy_hunk), (
+        "/resume should stay in the input until the active model turn finishes"
+    )
+
+
+def test_subagent_view_is_read_only_and_returns_to_the_orchestrator():
+    payload = (REPO / _entry()["patch_path"]).read_text(encoding="utf-8")
+    assert "read-only" in payload.lower()
+    assert "Esc returns to the orchestrator" in payload
+    assert "self.open(child)" not in payload, "the viewer must not replace the orchestrator's Agent"
+    assert "tree_owner_id" in payload, "ordinary session resume must not open child sessions interactively"

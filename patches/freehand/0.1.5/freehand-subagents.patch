@@ -1,12 +1,12 @@
 diff --git a/src/freehand/ui.py b/src/freehand/ui.py
-index 93ec412..90a3d24 100644
+index 93ec412..8a2da8d 100644
 --- a/src/freehand/ui.py
 +++ b/src/freehand/ui.py
 @@ -62,6 +62,7 @@ COMMAND_GROUPS = [
      ("Session", {
          "/new": "start a new session in this directory",
          "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
-+        "/subagents": "inspect and open child Freehand sessions",
++        "/subagents": "inspect child Freehand sessions in a read-only view",
          "/rename": "give this session a title",
          "/status": "model, credentials, context and cost of this session",
          "/quit": "leave (Ctrl-D also works)",
@@ -15,7 +15,7 @@ index 93ec412..90a3d24 100644
  
      BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
 -               "/mouse"}
-+               "/mouse", "/subagents", "/resume"}
++               "/mouse", "/subagents"}
  
      def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                   pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -28,13 +28,13 @@ index 93ec412..90a3d24 100644
          elif cmd == "/diff":
              self.diff(arg)
          elif cmd == "/copy":
-@@ -2792,6 +2795,109 @@ class Interactive:
+@@ -2792,6 +2795,158 @@ class Interactive:
          if session.credentials_problem(self.agent.cfg):
              self.say("This session has nothing to sign requests with now: /login.", "warn")
  
 +    # ---- /subagents, /mcp, /diff, /copy ---------------------------------------------------------------------------- #
 +    def subagents(self) -> None:
-+        """List and open the child sessions managed by the optional subagents MCP server."""
++        """List and view child sessions without replacing the orchestrator's active session."""
 +        from freehand import mcp
 +
 +        known = mcp.servers(session.load_settings())
@@ -93,7 +93,8 @@ index 93ec412..90a3d24 100644
 +            status = str(agent.get("status") or "unknown")
 +            task = " ".join(str(agent.get("task") or "").split())
 +            rows.append((f"{agent_id} · {status}", task[:100]))
-+        pick = self.select("Subagents", rows, subtitle="Enter opens the child session · /resume switches sessions; ctrl+a shows every folder")
++        pick = self.select("Subagents", rows,
++                           subtitle="Enter opens a read-only view · Esc returns to the orchestrator")
 +        if pick is None:
 +            return
 +
@@ -117,24 +118,90 @@ index 93ec412..90a3d24 100644
 +            self.say("This subagent's session ID and path do not match.", "err")
 +            return
 +
-+        where = Path(str(record.get("workdir") or self.cwd)).expanduser()
-+        if not where.is_dir():
-+            info = session.info(child)
-+            where = Path(str(info.get("cwd") or self.cwd)).expanduser()
-+        if where.is_dir() and where != self.cwd:
-+            self.cwd = where.resolve()
-+            if self.prompt is not None:
-+                self.prompt.files = inputs.FileIndex(self.cwd)
-+                history = self.prompt.buffer.history
-+                if isinstance(history, inputs.ProjectHistory):
-+                    history.cwd = str(self.cwd)
-+        self.open(child)
-+        self.forget_inputs()
-+        self.start_over()
 +        agent_id = str(record.get("agent_id") or child.name)
 +        status = str(record.get("status") or "unknown")
-+        self.say(f"Opened subagent {agent_id} ({status}); /resume switches sessions (ctrl+a shows every folder).", "dim")
++        task = " ".join(str(record.get("task") or "").split())
++        activity_cache: dict[str, Any] = {"stamp": None, "text": ""}
++        journal_path = child / "log" / "journal.jsonl"
++
++        def activity_tail() -> str:
++            try:
++                stat = journal_path.stat()
++            except OSError:
++                return self.subagent_activity(child, task)
++            stamp = (stat.st_mtime_ns, stat.st_size)
++            if stamp != activity_cache["stamp"]:
++                activity_cache["text"] = self.subagent_activity(child, task)
++                activity_cache["stamp"] = stamp
++            return activity_cache["text"]
++
++        stop_view = threading.Event()
++        try:
++            self.wait(
++                f"Subagent {agent_id} · {status} · read-only · Esc returns to the orchestrator; work keeps running",
++                stop_view.wait,
++                tail=activity_tail,
++            )
++        finally:
++            stop_view.set()
++        self.say(f"Back in the orchestrator. Subagent {agent_id} was left untouched.", "dim")
++
++    @staticmethod
++    def subagent_activity(child: Path, task: str = "") -> str:
++        """Return a compact tail of a child's journal for the read-only watcher."""
++        activity: list[str] = ["Task: " + task[:1000]] if task else []
++        for entry in export.timeline(child):
++            kind = entry.get("kind")
++            if kind == "user":
++                text = str(entry.get("text") or "")
++                if text != task:
++                    activity.append("> " + text)
++            elif kind == "assistant":
++                activity.append("● " + str(entry.get("text") or "")[:1000])
++            elif kind == "bash":
++                args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
++                command = str(args.get("command") or "")[:1000]
++                activity.append("$ " + command)
++                output = export.bash_output(entry)
++                if output:
++                    activity.extend("  " + line[:1000] for line in output.rstrip().splitlines()[-4:])
++                result = entry.get("result")
++                if isinstance(result, dict) and result.get("exit_code") is not None:
++                    activity.append(f"[exit {result['exit_code']}]")
++            elif kind == "finish":
++                activity.append("✓ " + str(entry.get("summary") or "Finished"))
++            elif kind == "turn_end":
++                status = str(entry.get("status") or "finished")
++                summary = " ".join(str(entry.get("summary") or "").split())
++                activity.append(f"Turn ended ({status})" + (f": {summary}" if summary else ""))
++            elif kind == "interrupt":
++                activity.append("Interrupted")
++            elif kind == "refusal":
++                activity.append("The model refused this turn")
++            elif kind == "compaction_failed":
++                activity.append("Context compaction failed")
++        if not activity:
++            return "Waiting for the subagent's first journal entries."
++        return "\n".join(activity[-100:])[-12000:]
 +
      # ---- /mcp, /diff, /copy ---------------------------------------------------------------------------------------- #
      def mcp(self, arg: str = "") -> None:
          """The person's MCP servers; one of them, asked for its tools. Looking only: the model reaches a server from
+@@ -2954,10 +3109,15 @@ class Interactive:
+         """This folder's sessions to switch to; ctrl+a every folder's. ctrl+r renames the one marked, ctrl+d moves
+         it to the trash (asked first)."""
+         everywhere = False
++
++        def resumable(item: dict[str, Any]) -> bool:
++            path = item["path"]
++            return path != self.dir and not session.info(path).get("tree_owner_id")
++
+         while True:
+             found = [s for s in (session.all_sessions() if everywhere else session.for_cwd(self.cwd))
+-                     if s["path"] != self.dir]
+-            if not found and not everywhere and not [s for s in session.all_sessions() if s["path"] != self.dir]:
++                     if resumable(s)]
++            if not found and not everywhere and not any(resumable(s) for s in session.all_sessions()):
+                 self.say("No earlier sessions.", "dim")
+                 return
+             keys = ("ctrl+a this folder" if everywhere else "ctrl+a every folder") + " · ctrl+r rename · ctrl+d delete"

@@ -159,10 +159,13 @@ concurrent agents in the tree.
 ## Optional FreeHand patches
 
 Both patches are optional. The `subagents` patch adds a `/subagents` command
-to list child tasks and statuses and open a selected child session. The
-`/subagents` and `/resume` are available while an agent is busy, so child
-status can be inspected or the active session can be switched during a
-long-running Bash call. The
+to list child tasks and statuses and watch a selected child's journal in a
+read-only view. The view has no message input or cancel action; `Esc` returns
+to the orchestrator and leaves the child running. Send follow-ups or stop a
+child through the root orchestrator. `/subagents` is available while the root
+agent is busy. `/resume` keeps FreeHand's built-in behavior: it returns to the
+input and runs after the active model turn finishes; its session picker hides
+managed child sessions so they stay read-only in `/subagents`. The
 `async-shell-steering` patch changes only interactive TUI sessions: an
 agent-issued Bash command stays synchronous unless a user message arrives
 while it is running. Each feature can be applied alone, or both can be applied

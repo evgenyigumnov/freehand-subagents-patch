@@ -16,6 +16,7 @@ The patcher currently supports only Ubuntu with the official FreeHand `uv tool` 
 ## Confirmed decisions
 
 - The subagent orchestration and lifecycle live entirely in a separate MCP server process.
+- The user sends instructions only to the root orchestrator. A selected child opens in a read-only activity view with no message input or cancellation action; Escape returns to the orchestrator and leaves the child running.
 - The `/subagents` inspection patch and the async shell-steering patch are independently installable and restorable.
 - Register the server with FreeHand using:
 
@@ -48,7 +49,7 @@ The target source is pinned to upstream commit [`50ffa8842478ff61982d1b2b543fe84
 | `src/freehand/runtime/shellenv.py` and `runtime/agent.py`, `tool_bash` | Bash subprocesses receive `FREEHAND_SESSION` and `FREEHAND_HOME`. | The MCP server command can select and isolate the current FreeHand root session. |
 | `src/freehand/session.py`, `sessions_dir`, `create` | Sessions and transcripts are stored separately under the FreeHand home. A session config contains its workdir and resolved provider/model settings. | The external server can launch independent sessions and default their workdir/model from the selected root session. |
 | `src/freehand/ui.py`, `run_headless`; `src/freehand/runtime/agent.py`, `Agent.run`; `src/freehand/cli.py`, `main`; `src/freehand/session.py`, `model_efforts` | In `freehand -p --json`, the `session` event is emitted immediately before `Agent.run()` loads the session config, task, and transcript. The CLI accepts model/provider/effort overrides before creating the session, and `session.model_efforts()` reports known service capabilities offline. | Pass inherited and agent-selected model settings as CLI arguments before launch; include agent instructions in the task text. Fit a requested effort to the nearest level when FreeHand reports a non-empty list. If its service metadata lists no levels, omit the `--effort` CLI override and return a warning; the child uses its FreeHand session configuration. Use the event to capture the exact child session ID/path, not as a synchronization barrier for changing files. Follow-ups resume that same session through `freehand -p --resume`; the server does not edit provider transcripts directly. |
-| `src/freehand/ui.py`, `Interactive`, `COMMAND_GROUPS` | The terminal command menu and session switching are implemented in `ui.py`; the UI can open an existing session directory. | Keep the `/subagents` patch confined to this TUI file. It calls the configured MCP server for metadata, then opens the returned child session. |
+| `src/freehand/ui.py`, `Interactive`, `COMMAND_GROUPS` | The terminal command menu and session switching are implemented in `ui.py`; `export.timeline()` reads a session journal. | Keep the `/subagents` patch confined to this TUI file. It calls the configured MCP server for metadata, then watches a child journal read-only without replacing the root `Agent`. |
 | `src/freehand/ui.py`, `Interactive.send`; `src/freehand/runtime/agent.py`, `Agent.queue_message`, `take_pending` | While the interactive agent is busy, the TUI already queues text in the root agent's inbox. `run_turn` drains that inbox before a model request. | The observed delay is inside a running tool call; preserve the existing input path and connect the inbox to the Bash lifecycle. |
 | `src/freehand/runtime/agent.py`, `Agent.tool_bash`, `run_turn`, `cancel` | `tool_bash` starts Bash in a new process group, writes merged output to a session output file, and waits synchronously for exit. `run_turn` dispatches tool calls in order; `cancel` kills the active process group. | The async patch adds session-owned background tracking after `tool_bash` returns control, queues completion data for a safe boundary, and stops its process groups on session shutdown. |
 | `src/freehand_subagent_patch/patcher.py`, `apply_patches`, `restore_patches`, `status` | Manifest schema 2 maps independent patch IDs to versioned artifacts, complete target paths, and source/patched SHA256 values. State schema 2 records active patch IDs and original backups for each target; schema 1 state is migrated as `subagents`. | Validate and compose selected artifacts in a stable order. Applying or restoring one feature preserves the other, including when both artifacts update `src/freehand/ui.py`; source drift is rejected before writes. |
@@ -111,14 +112,16 @@ The FreeHand MCP proxy starts the stdio process on demand and may stop it after 
 1. Resolves the configured MCP server from FreeHand settings.
 2. Calls the server's `list_agents` for the current root session.
 3. Shows active and completed child IDs, statuses, and task summaries.
-4. Opens a selected child session for transcript inspection.
+4. Shows a selected child's task and journal activity in a read-only view. The TUI keeps the root session active and does not provide a child message box or stop action.
 5. Shows a clear message if the server is absent or unavailable.
+
+Escape closes the activity view and returns to the orchestrator. It stops waiting for the view only; the child continues running. The orchestrator can send follow-ups or stop a child through the existing MCP operations.
 
 When it calls FreeHand's persistent MCP client, the UI temporarily supplies the current session in `FREEHAND_SESSION` so the background proxy expands the saved `${FREEHAND_SESSION}` value correctly. It restores the prior environment afterward and does not change saved MCP settings.
 
-The TUI does not spawn, stop, or message children directly. The MCP server owns those operations. The patch must not add provider tool schemas or dispatch branches.
+The TUI does not spawn, stop, or message children directly. The user sends messages to the root orchestrator, and the orchestrator chooses whether to use MCP operations. The MCP server owns child operations. The patch must not add provider tool schemas or dispatch branches.
 
-`/subagents` and `/resume` are allowed while an agent is busy, so the TUI can query child status or switch sessions during a long-running Bash call instead of returning the command to the input for later.
+`/subagents` is allowed while the root agent is busy because the read-only view does not replace its `Agent`. `/resume` keeps FreeHand's built-in busy behavior: it returns to the input and runs after the active model turn finishes. Its session picker hides MCP-managed child sessions, so `/subagents` is their read-only TUI view.
 
 ### Async shell-steering patch
 
