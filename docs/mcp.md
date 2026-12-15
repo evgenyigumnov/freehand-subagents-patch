@@ -105,18 +105,19 @@ JSON
 ```
 
 For multiline task text, encode the object instead of placing raw text after
-`-`. Python preserves quotes, punctuation, and newlines:
+`-`. Write line breaks as `\n` inside the JSON string. JSON booleans use
+lowercase `true` and `false`:
 
 ```bash
-python3 -c 'import json,sys; print(json.dumps({"task":sys.stdin.read()}, ensure_ascii=False))' \
-  <<'TASK' | freehand mcp call subagents spawn_agent -
-Review the error handling in src/.
-Report concrete issues with file paths and line numbers.
-TASK
+freehand mcp call subagents spawn_agent - <<'JSON'
+{"task":"Review the error handling in src/.\nReport concrete issues with file paths and line numbers.","fork_context":true}
+JSON
 ```
 
 The `-` argument reads JSON from standard input; it does not convert plain
-text into JSON.
+text into JSON. Send a non-empty `task` in the same object as any optional
+arguments. This avoids passing a JSON boolean such as `true` as a Python
+literal or accidentally reading an empty task from stdin.
 
 ### `send_message`
 
@@ -363,7 +364,7 @@ the exact names: `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, or
 ### A tool call reports invalid JSON
 
 Tool arguments must be a JSON object. The `-` argument reads JSON from stdin;
-it does not wrap plain task text. For multiline text, use the Python encoding
+it does not wrap plain task text. For multiline text, use the JSON here-document
 example in [the `spawn_agent` section](#spawn_agent).
 
 ### The daemon or socket is unavailable

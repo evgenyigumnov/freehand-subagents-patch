@@ -18,13 +18,15 @@ SERVER_INFO = {"name": "freehand-subagents", "version": "0.1.0"}
 TOOLS = [
     {
         "name": "spawn_agent",
-        "description": ("Start a child FreeHand session for a task. Arguments must be a JSON object; raw task text "
-                        "by itself is invalid. For a multiline task from Bash, convert the here-document text to JSON "
-                        "and pipe it to `freehand mcp call subagents spawn_agent -`, for example: "
-                        "`python3 -c 'import json,sys; print(json.dumps({\"task\":sys.stdin.read()}, "
-                        "ensure_ascii=False))' <<'TASK' | freehand mcp call subagents spawn_agent -`, followed by "
-                        "the task text and `TASK`. The `-` argument reads a JSON object from stdin; it does not "
-                        "convert plain text into JSON."),
+        "description": ("Start a child FreeHand session for a non-empty task. Pass a complete JSON object on stdin. "
+                        "For a Bash call, use a quoted here-document in this form:\n"
+                        "```bash\n"
+                        "freehand mcp call subagents spawn_agent - <<'JSON'\n"
+                        "{\"task\":\"Implement the HTTP server.\",\"workdir\":\"/path/to/project/server\","
+                        "\"fork_context\":true}\n"
+                        "JSON\n```. The `-` argument reads JSON from stdin; it does not convert plain text. "
+                        "Include all arguments in the object, use JSON booleans (`true` or `false`), and encode "
+                        "task line breaks as `\\n`. Do not construct this JSON with a Python command."),
         "inputSchema": {
             "type": "object",
             "properties": {

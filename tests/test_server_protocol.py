@@ -301,9 +301,10 @@ def test_spawn_tool_explains_json_object_for_multiline_shell_calls(runtime):
         assert "freehand mcp call subagents spawn_agent -" in description
         assert "stdin" in description
         assert "json object" in description
-        assert "raw task text by itself is invalid" in description
-        assert "python3 -c" in description
-        assert "json.dumps" in description
+        assert "<<'json'" in description
+        assert '"task":"' in description
+        assert '"fork_context":true' in description
+        assert "python3 -c" not in description
     finally:
         client.close()
 

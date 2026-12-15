@@ -37,15 +37,18 @@ Check that FreeHand can discover its tools:
 freehand mcp tools subagents
 ```
 
-Call a tool from FreeHand's Bash path. The arguments must be a JSON object;
-for a multiline task, let Python encode the JSON safely:
+Call a tool from FreeHand's Bash path. The arguments must be a JSON object.
+Pass the complete object to `-` with a quoted here-document:
 
 ```bash
-python3 -c 'import json,sys; print(json.dumps({"task":sys.stdin.read()}, ensure_ascii=False))' \
-  <<'TASK' | freehand mcp call subagents spawn_agent -
-Review the error handling in src/ and report concrete issues.
-TASK
+freehand mcp call subagents spawn_agent - <<'JSON'
+{"task":"Review the error handling in src/ and report concrete issues.","fork_context":true}
+JSON
 ```
+
+For multiline task text, encode line breaks as `\n` inside the JSON string.
+Use JSON boolean values (`true` or `false`); the `-` argument does not convert
+plain text into JSON.
 
 See the [MCP guide](docs/mcp.md) for all tool arguments, configuration,
 architecture, lifecycle details, and troubleshooting. It also explains how to
