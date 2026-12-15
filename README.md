@@ -1,5 +1,7 @@
 # FreeHand Subagents MCP
 
+Languages: English | Русский | Español | 中文 | हिन्दी | Français | العربية
+
 Run child FreeHand sessions through a standalone MCP server. FreeHand connects
 to the server with its existing MCP client commands; a separate supervisor
 manages child processes and their lifecycle.
