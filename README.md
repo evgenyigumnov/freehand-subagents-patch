@@ -4,6 +4,9 @@ Run child FreeHand sessions through a standalone MCP server. FreeHand connects
 to the server with its existing MCP client commands; a separate supervisor
 manages child processes and their lifecycle.
 
+This repository currently supports the MCP server only. It does not include a
+FreeHand patcher or patch FreeHand's installed files.
+
 ## Requirements
 
 - Python 3.9 or newer
@@ -51,23 +54,5 @@ Use JSON boolean values (`true` or `false`); the `-` argument does not convert
 plain text into JSON.
 
 See the [MCP guide](docs/mcp.md) for all tool arguments, configuration,
-architecture, lifecycle details, and troubleshooting. It also explains how to
-remove the registration and how to migrate existing installations.
-
-## Before updating a patch-enabled package
-
-Updating to an MCP-only package does not restore changes already applied to an
-installed FreeHand copy. If you want upstream files, use the old package to
-check both patch states and restore only IDs reported as `patched` before
-updating:
-
-```bash
-freehand-subagent-patch status subagents
-freehand-subagent-patch status async-shell-steering
-# Example when both are active:
-freehand-subagent-patch restore subagents async-shell-steering
-```
-
-These commands exist only in the old package and support only the documented
-FreeHand 0.1.5 Ubuntu `uv tool` installation. Read the [migration guide](docs/mcp.md#migrating-from-a-patch-enabled-package)
-before updating.
+architecture, lifecycle details, troubleshooting, registration removal, and
+upgrading from the earlier in-process supervisor version.

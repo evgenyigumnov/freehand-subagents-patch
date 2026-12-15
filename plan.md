@@ -1,6 +1,8 @@
 # Plan: FreeHand Subagent Patcher
 
-**Status:** all six implementation steps are complete. The supported server-only setup uses the standalone MCP server without changing FreeHand; the separate TUI patch remains optional.
+> **Архивный план:** описывает прежнюю реализацию с TUI/async-shell патчами для FreeHand. Эти патчи и patcher удалены; текущий проект поддерживает только standalone MCP-сервер. Для актуальных инструкций используйте [README](README.md) и [MCP guide](docs/mcp.md).
+
+**Статус:** все шесть шагов были завершены для прежней версии проекта; описанная здесь patch-функциональность больше не поддерживается.
 **Target:** Microsoft FreeHand `0.1.5`, official `install.sh` / `uv tool` installation on Ubuntu.
 **Patch catalog:** `https://github.com/evgenyigumnov/freehand-subagents-patch`.
 

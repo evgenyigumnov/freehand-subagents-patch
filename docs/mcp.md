@@ -1,7 +1,7 @@
 # FreeHand Subagents MCP Guide
 
 This guide covers setup, tool calls, configuration, architecture, process
-lifecycle, migration, and troubleshooting for the standalone MCP server.
+lifecycle, upgrades from an earlier MCP server version, and troubleshooting.
 
 ## Install and register
 
@@ -313,34 +313,6 @@ Do not run the old proxy and the new daemon as concurrent supervisors for the
 same tree. Removing a registration does not itself stop an already running
 daemon; stop active children first if they should not continue, or let the
 daemon's idle grace expire.
-
-## Migrating from a patch-enabled package
-
-An MCP-only package update removes the old package's patch manager and its
-patch files. It does not roll back changes already written to an installed
-FreeHand copy. If you want to restore the upstream files, use the
-`freehand-subagent-patch` command from the old package before updating it.
-
-Check both states in the old package:
-
-```bash
-freehand-subagent-patch status subagents
-freehand-subagent-patch status async-shell-steering
-```
-
-Restore only IDs reported as `patched`. For example, when both are active:
-
-```bash
-freehand-subagent-patch restore subagents async-shell-steering
-```
-
-If only one is active, pass only that ID. A `modified` status means the
-installed files differ from the recorded patch state and cannot be safely
-restored by the old tool. Investigate before updating. These status and
-restore commands are available only in the old package, whose supported
-target is the official Ubuntu `uv tool` installation of FreeHand 0.1.5 from
-upstream commit
-[`50ffa8842478ff61982d1b2b543fe8486412566c`](https://github.com/microsoft/FreeHand/tree/50ffa8842478ff61982d1b2b543fe8486412566c).
 
 ## Troubleshooting and limits
 

@@ -1,5 +1,7 @@
 # Plan 2: Independent TUI Patches and Asynchronous Bash Steering
 
+> **Archived plan:** this records FreeHand patch features that were later removed. The current project supports only the standalone MCP server; use [README](README.md) and [docs/mcp.md](docs/mcp.md) for current setup.
+
 **Status:** Complete; stages 1–6 are complete.
 **Target:** Microsoft FreeHand `0.1.5`, pinned upstream commit `50ffa8842478ff61982d1b2b543fe8486412566c`, official Ubuntu `uv tool` installation.
 

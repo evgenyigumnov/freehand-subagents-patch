@@ -1,5 +1,7 @@
 # Plan 3: Separate the MCP adapter from the tmux supervisor
 
+> **Archived plan:** this records a completed MCP lifecycle change and refers to older patch payloads only as out-of-scope history. The current project supports only the standalone MCP server; use [README](README.md) and [docs/mcp.md](docs/mcp.md) for current setup.
+
 **Status:** implementation and final verification complete; all 6 stages complete.
 **Research checked:** 2026-12-14.
 **Scope:** this repository only. Do not modify the separate test project, temporary FreeHand checkouts, or the upstream FreeHand installation.
