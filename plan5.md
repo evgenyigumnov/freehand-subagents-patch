@@ -1,6 +1,6 @@
 # План 5: дать оркестратору просмотр активности субагента
 
-**Статус:** план подготовлен; реализация не начата.
+**Статус:** реализация завершена; этапы 1–5 завершены.
 **Проверено:** 2026-12-15.
 **Область:** только MCP-сервер этого репозитория и его активная документация. В проекте не поддерживаются FreeHand-патчи. Не менять установленный FreeHand и не менять политику остановки процессов.
 
@@ -90,6 +90,8 @@
 
    **Validation:** После добавления сценариев выполнить `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py -k 'activity or inspect'`. Зафиксировать точный ожидаемый отказ до production-изменений.
 
+   **Результат (2026-12-15):** добавлен fake child с `model_call`, `text`, приватным `reasoning`, `tool_start`, release-marker и последующими `tool_end`/`result`; добавлены MCP E2E и IPC проверки dispatch/неверных аргументов. RED подтверждён до изменения production-кода командой `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py -k 'activity or inspect'`: **3 failed, 37 deselected**. Все три отказа ожидаемые: IPC отвечает `unknown MCP tool`, неверный аргумент отклоняется как неизвестный tool, MCP-вызов возвращает `isError: true` с `unknown MCP tool.`.
+
 2. **Захватывать и хранить нормализованную активность.**
 
    **Files:** `src/freehand_subagent_patch/server/supervisor.py`, `tests/test_server_protocol.py`.
@@ -97,6 +99,8 @@
    **Action:** Расширить разбор уже существующих JSON Lines. Белым списком принимать `text`, `model_call`, `tool_start` и `tool_end`; `session`/`result` оставить как сейчас. Исключить `reasoning` и неизвестные типы. Объединять text deltas в ограниченный preview; для tools хранить только name, время начала/завершения и небольшой очищенный args summary, не stdout/result. В каждой записи назначать `seq` и время приёма. Хранить ограниченное кольцо событий, `last_activity_at` и текущий незавершённый tool/model-call в поле записи агента. Сбрасывать текущее действие при terminal status. Опираться на существующий state lock/merge и ограниченную частоту сохранения, чтобы избежать записи всего ledger на каждый delta.
 
    **Validation:** Сначала довести unit/E2E проверки нормализации, очистки, cursor gap после вытеснения и terminal cleanup. Убедиться, что старые `spawn_agent`, `wait_agent`, `list_agents` и возвращаемый итог не меняют форму.
+
+   **Результат (2026-12-15):** `_run_child()` передаёт в supervisor только allowlist событий; reasoning и неизвестные типы пропускаются. В ledger добавлены монотонный на агента `seq`, кольцо до 100 событий, `last_activity_at` и `current_activity`; text delta объединяются и сбрасываются не чаще одного раза в 0,5 с, при структурных событиях и при чтении. Preview текста ограничен 320 символами, команды — 240; очищаются распространённые API token/password/Bearer/key patterns. Результаты tools в activity не копируются. Terminal status очищает `current_activity` и pending text, существующий snapshot пяти tools не менялся. RED для direct supervisor-теста подтвердил отсутствие метода до реализации; после изменений `PYTHONPATH=src python3 -m pytest -q tests/test_server_protocol.py -k 'supervisor_records_normalized_activity_in_shared_ledger or supervisor_activity_cursor_reports_events_lost_from_bounded_ring'` завершился **2 passed, 26 deselected**. Проверка старых сценариев `PYTHONPATH=src python3 -m pytest -q tests/test_server_protocol.py -k 'not get_agent_activity_observes_live_child_events_without_private_payloads and not get_agent_activity_reports_cursor_gap_after_ring_eviction'` завершилась **26 passed, 2 deselected**. Полный MCP/IPC сценарий остаётся ожидаемо RED до этапа 3.
 
 3. **Опубликовать `get_agent_activity` через MCP и IPC.**
 
@@ -106,6 +110,8 @@
 
    **Validation:** Повторить `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py tests/test_server_settings.py`. Все новые сценарии должны пройти; ответ должен оставаться в пределах IPC message limit и сохранять полезные ошибки неизвестного агента/аргументов.
 
+   **Результат (2026-12-15):** добавлены MCP schema/dispatch и IPC allowlist для `agent_id`, `after_seq`, `limit`; версия MCP/IPC не менялась. `wait_agent` и новый tool рекомендуют читать активность после timeout перед явным `stop_agent`. Отрицательный TDD-прогон до production-изменений: `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py -k 'get_agent_activity_schema or get_agent_activity_rejects_invalid_arguments or wait_agent_tool or initialize_and_tools_list or ipc_dispatches_agent_activity or ipc_rejects_unexpected_agent_activity_argument'` — **11 failed, 39 deselected** из-за отсутствовавших schema/allowlist/валидации и подсказки wait. После реализации связанный прогон завершился **15 passed, 35 deselected**. Полная команда шага `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py tests/test_server_settings.py` завершилась **67 passed**; первый запуск нашёл устаревшее ожидание списка из пяти tool, оно обновлено, повторный запуск зелёный. E2E проверяет ответ до завершения fake child и размер ограниченной страницы меньше 128 KiB (IPC лимит — 1 MiB).
+
 4. **Обновить MCP- и архитектурную документацию.**
 
    **Files:** `docs/mcp.md`, `ARCHITECTURE.md`.
@@ -113,6 +119,8 @@
    **Action:** В MCP-руководстве добавить таблицу аргументов и JSON-пример `get_agent_activity`, объяснить cursor/limit, bounded event tail, исключение reasoning и порядок действий после тайм-аута. В архитектуре обновить число инструментов с пяти до шести и описать поток `freehand --json` → нормализованный bounded activity ring в ledger → `get_agent_activity` через IPC. Не описывать чтение provider-native transcript как механизм live-наблюдения.
 
    **Validation:** Сверить инструмент, аргументы, значения лимитов, поля ответа и предупреждения об активности с реализацией и схемой. Выполнить `git diff --check`.
+
+   **Результат (2026-12-15):** `docs/mcp.md` описывает шестой tool, параметры/cursor, bounded tail, форму ответа, ограничения private data, порядок действий после timeout и примеры вызова/ответа. `ARCHITECTURE.md` описывает путь `freehand --json` → нормализованный activity ring в shared ledger → MCP/IPC чтение, без `transcript.json`. Сверка schema/реализации/документации подтвердила лимиты 20/50/100 и preview 320/240; `git diff --check` завершился с кодом 0.
 
 5. **Провести финальную проверку без tmux E2E.**
 
@@ -130,6 +138,8 @@
    ```
 
    Зафиксировать точные результаты и пропуски. tmux E2E остаётся исключённым по прежней просьбе пользователя.
+
+   **Результат (2026-12-15):** при ревью добавлен сценарий для финального `text` delta перед `result`; до исправления он завершился RED (**1 failed, 35 deselected**), после принудительного flush на `result` и EOF — **1 passed, 35 deselected**. Финальные проверки после исправления: `PYTHONPATH=src python3 -m pytest -q tests/test_server_ipc.py tests/test_server_protocol.py tests/test_server_settings.py` — **68 passed**; `PYTHONPATH=src python3 -m pytest -q --ignore=tests/test_server_tmux_lifecycle.py` — **77 passed**; `python3 -m compileall -q src/freehand_subagent_patch` — код 0; `git diff --check` — код 0. `tests/test_server_tmux_lifecycle.py` не запускался; установленный FreeHand и tmux не трогались.
 
 ## Риски и ограничения
 

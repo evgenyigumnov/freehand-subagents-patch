@@ -61,14 +61,34 @@ TOOLS = [
     {
         "name": "wait_agent",
         "description": ("Wait once for up to 10 seconds by default (30 seconds maximum) for a child task or queued "
-                        "follow-up. If it is still running, return the current status to the orchestrator and stop. "
-                        "Do not poll in a Bash loop; another status check can be requested later."),
+                        "follow-up. If the wait times out, call `get_agent_activity` before deciding whether to "
+                        "stop the child. Do not poll in a Bash loop; return the current status and let the "
+                        "orchestrator decide whether to request a checkpoint, wait later, or explicitly stop it."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent_id": {"type": "string"},
                 "timeout_s": {"type": "number", "minimum": 0,
                               "description": "Optional wait duration in seconds; defaults to 10 and is capped at 30."},
+            },
+            "required": ["agent_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_agent_activity",
+        "description": ("Read a bounded snapshot of a child’s recent visible activity. Use this after a "
+                        "`wait_agent` timeout and before deciding whether to `stop_agent`. This is observation "
+                        "only: it does not change or stop the child. It excludes private reasoning and complete "
+                        "tool outputs; pass `after_seq` from a previous response to continue from its cursor."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "The child identifier returned by spawn_agent."},
+                "after_seq": {"type": "integer", "minimum": 0,
+                              "description": "Optional cursor; return only events with a larger sequence."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20,
+                          "description": "Maximum events to return; defaults to the latest 20."},
             },
             "required": ["agent_id"],
             "additionalProperties": False,
@@ -109,6 +129,7 @@ _TOOL_ARGUMENTS = {
     "spawn_agent": {"task", "agent", "workdir", "model", "reasoning_effort", "max_concurrent", "fork_context"},
     "send_message": {"agent_id", "message"},
     "wait_agent": {"agent_id", "timeout_s"},
+    "get_agent_activity": {"agent_id", "after_seq", "limit"},
     "stop_agent": {"agent_id"},
     "list_agents": set(),
 }
@@ -139,6 +160,9 @@ def _dispatch_tool(supervisor: AgentSupervisor, name: Any, arguments: Any) -> di
         return supervisor.send_message(arguments.get("agent_id"), arguments.get("message"))
     if name == "wait_agent":
         return supervisor.wait(arguments.get("agent_id"), arguments.get("timeout_s"))
+    if name == "get_agent_activity":
+        return supervisor.get_agent_activity(arguments.get("agent_id"), arguments.get("after_seq"),
+                                              arguments.get("limit"))
     if name == "stop_agent":
         return supervisor.stop(arguments.get("agent_id"))
     return supervisor.list_agents()

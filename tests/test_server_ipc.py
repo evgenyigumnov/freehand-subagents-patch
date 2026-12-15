@@ -47,6 +47,8 @@ def ipc_server(tmp_path):
     def dispatch(name, arguments):
         if name == "list_agents":
             return {"agents": []}
+        if name == "get_agent_activity":
+            return {"agent_id": arguments["agent_id"], "status": "running", "events": []}
         if name == "wait_agent":
             if arguments.get("agent_id") == "slow":
                 time.sleep(0.25)
@@ -71,6 +73,20 @@ def test_ipc_health_and_valid_tool_dispatch(ipc_server):
     path, _, _ = ipc_server
     assert health_check(path, timeout_s=1) == {"ok": True}
     assert call_tool(path, "list_agents", {}, timeout_s=1) == {"agents": []}
+
+
+def test_ipc_dispatches_agent_activity(ipc_server):
+    path, _, _ = ipc_server
+    assert call_tool(path, "get_agent_activity", {"agent_id": "agent-1", "after_seq": 4,
+                                                    "limit": 10}, timeout_s=1) == {
+        "agent_id": "agent-1", "status": "running", "events": [],
+    }
+
+
+def test_ipc_rejects_unexpected_agent_activity_argument(ipc_server):
+    path, _, _ = ipc_server
+    with pytest.raises(IPCRemoteError, match="unexpected argument"):
+        call_tool(path, "get_agent_activity", {"agent_id": "agent-1", "unexpected": True}, timeout_s=1)
 
 
 @pytest.mark.parametrize(

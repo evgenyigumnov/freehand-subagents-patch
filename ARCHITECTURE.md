@@ -8,9 +8,10 @@ FreeHand connects to the server through its existing `freehand mcp` client
 commands; MCP calls run through FreeHand's normal Bash path and do not add
 native tools to the model loop.
 
-The MCP surface consists of five tools: `spawn_agent`, `send_message`,
-`wait_agent`, `stop_agent`, and `list_agents`. The stdio adapter is stateless;
-a separate daemon owns child processes and their lifecycle.
+The MCP surface consists of six tools: `spawn_agent`, `send_message`,
+`wait_agent`, `get_agent_activity`, `stop_agent`, and `list_agents`. The stdio
+adapter is stateless; a separate daemon owns child processes and their
+lifecycle.
 
 ## Request flow
 
@@ -61,6 +62,24 @@ session. The daemon is independent of the stdio adapter and does not require an
 external process manager. Root and nested FreeHand sessions have separate
 daemons, while their children share a tree ledger and stable `tree_owner_id`
 so limits and shutdown can cover the whole tree.
+
+## Live child activity
+
+The supervisor already reads each child's `freehand -p --json` stdout as JSON
+Lines. It normalizes only `text`, `model_call`, `tool_start`, and `tool_end`
+events into a per-agent ring of at most 100 records in the private shared tree
+ledger. Text deltas are coalesced; event previews and tool-command summaries
+are size-limited and common credential patterns are redacted. Reasoning,
+unknown event types, and complete tool results are not stored in the activity
+ring.
+
+`get_agent_activity` reads the agent record and event ring through the existing
+MCP-to-IPC path. Per-agent sequence numbers support incremental reads with
+`after_seq`; `history_truncated` reports when a default tail omits older events
+or a cursor falls behind the retained ring. A child owner updates the ledger
+with the existing state lock and merge logic, so a root daemon can read a
+nested child's events. The tool does not open or edit `transcript.json`, and
+it does not change or stop the child process.
 
 The daemon receives the adapter's environment directly; secret values do not
 appear in its command arguments. Its diagnostic log and Unix socket are mode

@@ -281,6 +281,7 @@ class IPCServer:
         "spawn_agent": {"task", "agent", "workdir", "model", "reasoning_effort", "max_concurrent", "fork_context"},
         "send_message": {"agent_id", "message"},
         "wait_agent": {"agent_id", "timeout_s"},
+        "get_agent_activity": {"agent_id", "after_seq", "limit"},
         "stop_agent": {"agent_id"},
         "list_agents": set(),
     }

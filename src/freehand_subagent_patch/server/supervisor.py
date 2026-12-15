@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import selectors
 import shlex
 import shutil
@@ -31,11 +32,41 @@ except ImportError:  # pragma: no cover - the supported installation is Ubuntu
 ACTIVE_STATUSES = {"starting", "running", "queued", "stopping"}
 MAX_RESULT_CHARS = 8192
 MAX_TASK_CHARS = 512
+MAX_ACTIVITY_EVENTS = 100
+MAX_ACTIVITY_TEXT_CHARS = 320
+MAX_ACTIVITY_COMMAND_CHARS = 240
+MAX_ACTIVITY_RAW_TEXT_CHARS = 2048
+DEFAULT_ACTIVITY_LIMIT = 20
+MAX_ACTIVITY_LIMIT = 50
+ACTIVITY_TEXT_FLUSH_INTERVAL_S = 0.5
 DEFAULT_WAIT_TIMEOUT_S = 10.0
 MAX_WAIT_TIMEOUT_S = 30.0
 REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh", "max"}
 REASONING_EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
 _MISSING = object()
+_ACTIVITY_EVENT_TYPES = {"text", "model_call", "tool_start", "tool_end"}
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)(\b[\w.-]*(?:api[_-]?(?:key|token)|access[_-]?token|token|auth(?:orization)?|password|passwd|"
+    r"secret|credential)[\w.-]*\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+_KNOWN_CREDENTIAL = re.compile(
+    r"(?i)\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"AKIA[0-9A-Z]{16})\b"
+)
+
+
+def _activity_preview(value: str, max_chars: int) -> str:
+    """Return a short, single-line preview with common credential forms removed."""
+    text = _CONTROL_CHARS.sub(" ", value)
+    text = _BEARER_CREDENTIAL.sub("Bearer [redacted]", text)
+    text = _CREDENTIAL_ASSIGNMENT.sub(lambda match: match.group(1) + "[redacted]", text)
+    text = _KNOWN_CREDENTIAL.sub("[redacted]", text)
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        text = text[: max_chars - 1] + "…"
+    return text
 
 
 class SupervisorError(ValueError):
@@ -201,6 +232,10 @@ class AgentSupervisor:
         self.threads: dict[str, threading.Thread] = {}
         self.ready_events: dict[str, threading.Event] = {}
         self.stop_events: dict[str, threading.Event] = {}
+        self._activity_text: dict[str, str] = {}
+        self._activity_text_dirty: set[str] = set()
+        self._activity_text_pending_at: dict[str, float] = {}
+        self._activity_text_last_flush: dict[str, float] = {}
         self.shutting_down = False
         self.current_config = self._session_config(self.current_session)
         self.root_config = self._session_config(self.root_session)
@@ -411,6 +446,7 @@ class AgentSupervisor:
                 record.update(status="stopped", result=record.get("result") or "server restarted",
                               error="server restarted", updated_at=time.time(), pgid=None, pid=None)
                 record["worker_active"] = False
+                record["current_activity"] = None
                 changed = True
         if changed or metadata_needs_save:
             self._save_locked()
@@ -438,6 +474,151 @@ class AgentSupervisor:
         if isinstance(error, str) and len(error) > 2048:
             snapshot["error"] = error[:2048] + "\n[error truncated]"
         return snapshot
+
+    @staticmethod
+    def _append_activity_locked(record: dict[str, Any], event_type: str, at: float,
+                                **fields: Any) -> dict[str, Any]:
+        sequence = record.get("activity_seq")
+        sequence = sequence if type(sequence) is int and sequence >= 0 else 0
+        sequence += 1
+        event = {"seq": sequence, "at": at, "type": event_type}
+        event.update(fields)
+        events = record.get("activity_events")
+        events = list(events) if isinstance(events, list) else []
+        events.append(event)
+        record["activity_events"] = events[-MAX_ACTIVITY_EVENTS:]
+        record["activity_seq"] = sequence
+        record["last_activity_at"] = at
+        return event
+
+    def _flush_activity_text_locked(self, agent_id: str, record: dict[str, Any], *, force: bool) -> bool:
+        if agent_id not in self._activity_text_dirty:
+            return False
+        now = time.monotonic()
+        last_flush = self._activity_text_last_flush.get(agent_id, now)
+        if not force and now - last_flush < ACTIVITY_TEXT_FLUSH_INTERVAL_S:
+            return False
+        raw = self._activity_text.get(agent_id, "")
+        summary = _activity_preview(raw, MAX_ACTIVITY_TEXT_CHARS)
+        self._activity_text_dirty.discard(agent_id)
+        self._activity_text_last_flush[agent_id] = now
+        if not summary:
+            return False
+        at = self._activity_text_pending_at.pop(agent_id, time.time())
+        self._append_activity_locked(record, "text", at, summary=summary)
+        current = record.get("current_activity")
+        if isinstance(current, dict):
+            current = dict(current)
+            current["summary"] = summary
+            record["current_activity"] = current
+        return True
+
+    def _clear_activity_locked(self, agent_id: str, record: dict[str, Any]) -> None:
+        record["current_activity"] = None
+        self._activity_text.pop(agent_id, None)
+        self._activity_text_dirty.discard(agent_id)
+        self._activity_text_pending_at.pop(agent_id, None)
+        self._activity_text_last_flush.pop(agent_id, None)
+
+    def _record_activity_event_locked(self, agent_id: str, record: dict[str, Any],
+                                      source: dict[str, Any]) -> bool:
+        event_type = source.get("type")
+        if not isinstance(event_type, str) or event_type not in _ACTIVITY_EVENT_TYPES:
+            return False
+        if event_type == "text":
+            delta = source.get("delta")
+            if not isinstance(delta, str) or not delta:
+                return False
+            current = self._activity_text.get(agent_id, "")
+            self._activity_text[agent_id] = (current + delta)[-MAX_ACTIVITY_RAW_TEXT_CHARS:]
+            self._activity_text_dirty.add(agent_id)
+            self._activity_text_pending_at[agent_id] = time.time()
+            return self._flush_activity_text_locked(agent_id, record, force=False)
+
+        changed = self._flush_activity_text_locked(agent_id, record, force=True)
+        at = time.time()
+        if event_type == "model_call":
+            self._activity_text[agent_id] = ""
+            self._activity_text_last_flush[agent_id] = time.monotonic()
+            current = {"type": "model", "started_at": at}
+            turn = source.get("turn")
+            if type(turn) is int:
+                current["turn"] = turn
+            record["current_activity"] = current
+            self._append_activity_locked(record, "model_call", at, **({"turn": turn} if type(turn) is int else {}))
+            return True
+
+        name = source.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return changed
+        name = _activity_preview(name, 80)
+        if not name:
+            return changed
+        if event_type == "tool_start":
+            args = source.get("args")
+            command = args.get("command") if isinstance(args, dict) else None
+            summary = _activity_preview(command, MAX_ACTIVITY_COMMAND_CHARS) if isinstance(command, str) else ""
+            current = {"type": "tool", "name": name, "started_at": at}
+            fields = {"name": name}
+            if summary:
+                current["summary"] = summary
+                fields["summary"] = summary
+            record["current_activity"] = current
+            self._append_activity_locked(record, "tool_start", at, **fields)
+            return True
+
+        self._append_activity_locked(record, "tool_end", at, name=name)
+        current = record.get("current_activity")
+        if isinstance(current, dict) and current.get("type") == "tool" and current.get("name") == name:
+            record["current_activity"] = None
+        return True
+
+    def get_agent_activity(self, agent_id: Any, after_seq: Any = None,
+                           limit: Any = None) -> dict[str, Any]:
+        if after_seq is not None and (type(after_seq) is not int or after_seq < 0):
+            raise SupervisorError("after_seq must be a non-negative integer.")
+        if limit is None:
+            limit_value = DEFAULT_ACTIVITY_LIMIT
+        elif type(limit) is not int or not 1 <= limit <= MAX_ACTIVITY_LIMIT:
+            raise SupervisorError("limit must be an integer from 1 to " + str(MAX_ACTIVITY_LIMIT) + ".")
+        else:
+            limit_value = limit
+        with self.condition:
+            self._refresh_state_locked()
+            record = self._get_record(agent_id)
+            changed = self._flush_activity_text_locked(agent_id, record, force=True)
+            if record.get("status") in {"completed", "error", "stopped"} and record.get("current_activity") is not None:
+                self._clear_activity_locked(agent_id, record)
+                changed = True
+            if changed:
+                record["updated_at"] = time.time()
+                self._save_locked()
+
+            raw_events = record.get("activity_events")
+            events = [copy.deepcopy(event) for event in raw_events if isinstance(event, dict)] \
+                if isinstance(raw_events, list) else []
+            sequence = record.get("activity_seq")
+            latest_seq = sequence if type(sequence) is int and sequence >= 0 else 0
+            if after_seq is None:
+                selected = events[-limit_value:]
+                first_seq = events[0].get("seq") if events else None
+                history_truncated = bool((type(first_seq) is int and first_seq > 1) or len(events) > len(selected))
+            else:
+                available = [event for event in events
+                             if type(event.get("seq")) is int and event["seq"] > after_seq]
+                selected = available[:limit_value]
+                first_seq = events[0].get("seq") if events else None
+                history_truncated = bool(type(first_seq) is int and after_seq < first_seq - 1)
+            next_seq = selected[-1]["seq"] if selected else (after_seq if after_seq is not None else latest_seq)
+            return {
+                "agent_id": record.get("agent_id"),
+                "status": record.get("status"),
+                "last_activity_at": record.get("last_activity_at"),
+                "current_activity": copy.deepcopy(record.get("current_activity")),
+                "events": selected,
+                "next_seq": next_seq,
+                "history_truncated": history_truncated,
+            }
 
     def _get_record(self, agent_id: Any) -> dict[str, Any]:
         if not isinstance(agent_id, str) or not agent_id:
@@ -535,6 +716,10 @@ class AgentSupervisor:
             "returncode": None,
             "result": None,
             "error": None,
+            "activity_events": [],
+            "activity_seq": 0,
+            "last_activity_at": None,
+            "current_activity": None,
             "queued_messages": [],
             "worker_active": True,
         }
@@ -740,8 +925,18 @@ class AgentSupervisor:
         elif event_type == "result":
             with self.condition:
                 record = self.records[agent_id]
+                self._flush_activity_text_locked(agent_id, record, force=True)
                 record["result"] = str(event.get("summary") or "")
                 record["child_status"] = str(event.get("status") or "unknown")
+                now = time.time()
+                record["last_activity_at"] = now
+                record["updated_at"] = now
+                self._save_locked()
+        elif isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
+            with self.condition:
+                record = self.records.get(agent_id)
+                if record is None or not self._record_activity_event_locked(agent_id, record, event):
+                    return
                 record["updated_at"] = time.time()
                 self._save_locked()
 
@@ -771,6 +966,7 @@ class AgentSupervisor:
                                   error=previous_error or "stopped", pgid=None, pid=None)
                     record["queued_messages"] = []
                     record["worker_active"] = False
+                    self._clear_activity_locked(agent_id, record)
                     self._save_locked()
                     self.ready_events[agent_id].set()
                     self.condition.notify_all()
@@ -785,6 +981,7 @@ class AgentSupervisor:
                     continue
                 status = "completed" if returncode == 0 and child_status not in {"error", "interrupted"} else "error"
                 record.update(status=status, pgid=None, pid=None, worker_active=False, updated_at=time.time())
+                self._clear_activity_locked(agent_id, record)
                 self._save_locked()
                 self.ready_events[agent_id].set()
                 self.condition.notify_all()
@@ -875,12 +1072,15 @@ class AgentSupervisor:
                     except ValueError:
                         continue
                     if isinstance(event, dict):
-                        if event.get("type") == "session":
+                        event_type = event.get("type")
+                        if event_type == "session":
                             self._event(agent_id, event)
                             saw_session = True
-                        elif event.get("type") == "result":
+                        elif event_type == "result":
                             result = str(event.get("summary") or "")
                             child_status = str(event.get("status") or "unknown")
+                            self._event(agent_id, event)
+                        elif isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
                             self._event(agent_id, event)
                 if process.poll() is not None and not ready:
                     # Read a final buffered line before treating EOF as the end of the stream.
@@ -892,12 +1092,15 @@ class AgentSupervisor:
                     except ValueError:
                         continue
                     if isinstance(event, dict):
-                        if event.get("type") == "session":
+                        event_type = event.get("type")
+                        if event_type == "session":
                             self._event(agent_id, event)
                             saw_session = True
-                        elif event.get("type") == "result":
+                        elif event_type == "result":
                             result = str(event.get("summary") or "")
                             child_status = str(event.get("status") or "unknown")
+                            self._event(agent_id, event)
+                        elif isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
                             self._event(agent_id, event)
         returncode = process.wait()
         _cleanup_group(process.pid, self.shutdown_grace_s)
@@ -905,6 +1108,7 @@ class AgentSupervisor:
         with self.condition:
             self.processes.pop(agent_id, None)
             record = self.records[agent_id]
+            self._flush_activity_text_locked(agent_id, record, force=True)
             record.update(pid=None, pgid=None, returncode=returncode, updated_at=time.time())
             self._save_locked()
             self.condition.notify_all()
@@ -1032,6 +1236,7 @@ class AgentSupervisor:
                 current = self.records[key]
                 current.update(status="stopped", result=current.get("result") or "stopped", error="stopped",
                                 pgid=None, pid=None, worker_active=False, updated_at=time.time())
+                self._clear_activity_locked(key, current)
             self._save_locked()
             self.condition.notify_all()
             return self._snapshot(self.records[agent_id])
@@ -1084,5 +1289,6 @@ class AgentSupervisor:
                     record.update(status="stopped", result=record.get("result") or "stopped",
                                   error="server shutdown", pgid=None, pid=None, worker_active=False,
                                   updated_at=time.time())
+                    self._clear_activity_locked(agent_id, record)
             self._save_locked()
             self.condition.notify_all()

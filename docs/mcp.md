@@ -77,7 +77,7 @@ it owns child work.
 
 ## MCP tools
 
-The server exposes five tools. Use the `agent_id` returned by `spawn_agent`
+The server exposes six tools. Use the `agent_id` returned by `spawn_agent`
 for operations on that child. In the examples below, `-` tells
 `freehand mcp call` to read a JSON object from standard input.
 
@@ -139,9 +139,16 @@ JSON
 
 Waits for a child or queued follow-up once. The default wait is 10 seconds and
 each call is capped at 30 seconds. If work is still active, the response
-contains its current status and `wait_timed_out: true`. Return that status to
-the orchestrator and request another bounded check later; do not loop over
-calls in Bash.
+contains its current status and `wait_timed_out: true`. After a timeout, call
+`get_agent_activity` once before deciding whether to stop the child. Use the
+activity and its timestamp as context, then request another bounded wait,
+queue a checkpoint with `send_message`, or explicitly stop it. A queued message
+runs after the active turn finishes; do not loop over calls in Bash.
+
+For example, if the activity shows a recent bash command, return that snapshot
+and wait again later when appropriate. If the child needs to report a
+checkpoint, queue that request with `send_message`; if you decide its work
+should end, call `stop_agent` explicitly.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -153,6 +160,76 @@ freehand mcp call subagents wait_agent - <<'JSON'
 {"agent_id":"agent-0123456789ab","timeout_s":10}
 JSON
 ```
+
+### `get_agent_activity`
+
+Reads a bounded, read-only snapshot of a child’s recent visible activity. Use
+it after `wait_agent` returns `wait_timed_out: true` and before deciding
+whether to call `stop_agent`. It does not change or stop the child.
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `agent_id` | string | Yes | Child identifier from `spawn_agent`. |
+| `after_seq` | integer | No | Non-negative cursor; return events whose sequence is greater than this value. |
+| `limit` | integer | No | Maximum events to return, from 1 to 50; defaults to 20. |
+
+Without `after_seq`, the response contains the most recent event tail. With a
+cursor, events are returned in sequence order and `next_seq` is the cursor for
+the next call:
+
+```bash
+freehand mcp call subagents get_agent_activity - <<'JSON'
+{"agent_id":"agent-0123456789ab","after_seq":8,"limit":20}
+JSON
+```
+
+Example response:
+
+```json
+{
+  "agent_id": "agent-0123456789ab",
+  "status": "running",
+  "last_activity_at": 1797350400.25,
+  "current_activity": {
+    "type": "tool",
+    "name": "bash",
+    "summary": "pytest -q tests/test_server_protocol.py",
+    "started_at": 1797350390.0
+  },
+  "events": [
+    {
+      "seq": 9,
+      "at": 1797350390.0,
+      "type": "tool_start",
+      "name": "bash",
+      "summary": "pytest -q tests/test_server_protocol.py"
+    }
+  ],
+  "next_seq": 9,
+  "history_truncated": false
+}
+```
+
+The response contains the child `status`, `last_activity_at` (Unix timestamp
+or `null`), `current_activity` (the current model call or tool, or `null`),
+normalized `events`, `next_seq`, and `history_truncated`. Each event has an
+increasing per-agent `seq`, timestamp `at`, and type. Text checkpoints and tool
+previews may also have a `summary`; tool events include the tool `name`.
+
+The ledger retains at most 100 events per child. A `limit` smaller than the
+available tail returns only that page. `history_truncated: true` means older
+events were omitted by the default tail or were evicted from the ring; when
+using `after_seq`, it signals a gap before the oldest retained event. Pass the
+returned `next_seq` to retrieve later events.
+
+Only visible text, model-call markers, and tool start/end markers are kept.
+Private reasoning and complete tool results are excluded, and activity is read
+from the child’s `freehand --json` event stream rather than its
+provider-specific `transcript.json`. Text summaries are capped at 320
+characters; bash command previews are capped at 240 characters and redact
+common credential patterns. Redaction is limited to known formats, so previews
+should not be treated as a general secret scrubber. `current_activity` and
+`last_activity_at` are clues about work, not a health check.
 
 ### `stop_agent`
 
@@ -330,8 +407,8 @@ directory must still exist.
 ### FreeHand reports an unknown tool
 
 List the registered tools with `freehand mcp tools subagents` and use one of
-the exact names: `spawn_agent`, `send_message`, `wait_agent`, `stop_agent`, or
-`list_agents`.
+the exact names: `spawn_agent`, `send_message`, `wait_agent`,
+`get_agent_activity`, `stop_agent`, or `list_agents`.
 
 ### A tool call reports invalid JSON
 
