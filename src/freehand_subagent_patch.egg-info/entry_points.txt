@@ -1,0 +1,2 @@
+[console_scripts]
+freehand-subagents-mcp = freehand_subagent_patch.server.protocol:main

@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: freehand-subagent-patch
+Version: 0.1.0
+Summary: Standalone MCP server for orchestrating FreeHand subagents
+Requires-Python: >=3.9

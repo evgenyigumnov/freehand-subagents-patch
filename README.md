@@ -53,6 +53,23 @@ For multiline task text, encode line breaks as `\n` inside the JSON string.
 Use JSON boolean values (`true` or `false`); the `-` argument does not convert
 plain text into JSON.
 
-See the [MCP guide](docs/mcp.md) for all tool arguments, configuration,
+## MCP tools
+
+The server provides six tools:
+
+- `spawn_agent` — starts a child FreeHand session for a task and returns its
+  `agent_id`.
+- `send_message` — queues follow-up instructions for a child; they run after
+  its current turn finishes.
+- `wait_agent` — waits for a child or queued follow-up and returns its current
+  status if the wait times out.
+- `get_agent_activity` — reads a bounded, read-only snapshot of a child's
+  recent visible activity.
+- `stop_agent` — stops a child and its descendant process groups, discarding
+  queued follow-ups.
+- `list_agents` — lists child sessions owned by the current root session.
+
+See the [MCP guide](docs/mcp.md) for arguments, examples, configuration,
 architecture, lifecycle details, troubleshooting, registration removal, and
-upgrading from the earlier in-process supervisor version.
+upgrading from the earlier in-process supervisor version. Calls use JSON
+objects; `list_agents` takes an empty object.
